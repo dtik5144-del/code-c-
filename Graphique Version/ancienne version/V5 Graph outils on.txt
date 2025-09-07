@@ -1,0 +1,1727 @@
+#include <windows.h>
+#include <gdiplus.h>
+#include <wininet.h>
+#include <vector>
+#include <string>
+#include <sstream>
+#include <iostream>
+#include <algorithm>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <cmath>
+#include <random>
+
+// IMPORTANT: Vous devez inclure la bibliothèque nlohmann/json.hpp pour l'analyse JSON.
+// Vous pouvez généralement l'ajouter à votre projet en téléchargeant le fichier d'en-tête unique depuis :
+// https://github.com/nlohmann/json/releases
+// Et en le plaçant dans le même répertoire que votre fichier .cpp.
+#include "json.hpp" // Utilisez des guillemets pour les fichiers locaux
+
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "wininet.lib")
+
+using json = nlohmann::json;
+using namespace Gdiplus;
+
+// --- Structures de données ---
+
+struct Candle {
+    long timestamp;
+    float open, high, low, close;
+    long volume;
+};
+
+struct ChartPoint {
+    float candleIndexFloat;
+    float priceFloat;
+};
+
+struct BrushStroke {
+    std::vector<ChartPoint> chartPoints;
+    Color color;
+    float thickness;
+    size_t id;
+};
+
+struct HorizontalLine {
+    float price;
+    Color color;
+    size_t id;
+};
+
+struct RectangleDrawing {
+    ChartPoint p1_chart, p2_chart;
+    Color color;
+    size_t id;
+};
+
+struct TextLabel {
+    ChartPoint chartPosition;
+    std::wstring text;
+    Color color;
+    size_t id;
+};
+
+// --- Énumérations ---
+
+enum DrawingTool {
+    TOOL_NONE,
+    TOOL_BRUSH,
+    TOOL_HORIZONTAL_LINE,
+    TOOL_RECTANGLE,
+    TOOL_TEXT,
+    TOOL_DELETE,
+    TOOL_COUNT
+};
+
+enum IndicatorType {
+    INDICATOR_EMA50,
+    INDICATOR_EMA100,
+    INDICATOR_EMA200,
+    INDICATOR_VWAP,
+    INDICATOR_COUNT
+};
+
+// --- Variables Globales ---
+
+std::vector<Candle> candles;
+
+float g_scrollOffset = 0.0f;
+float g_zoomLevel = 1.0f;
+bool g_isPanning = false;
+POINT g_lastMousePos;
+int g_mouseHoverX = -1;
+int g_mouseHoverY = -1;
+int g_hoveredCandleIndex = -1;
+
+std::vector<std::string> g_timeframeStrings = {"1m", "5m", "15m", "1h", "4h", "1d", "1w"};
+std::string g_currentInterval = "5m";
+std::vector<RECT> g_timeframeButtonRects;
+int g_hoveredTimeframeButton = -1;
+
+DrawingTool g_currentTool = TOOL_NONE;
+std::vector<RECT> g_toolButtonRects;
+int g_hoveredToolButton = -1;
+
+std::vector<BrushStroke> g_brushStrokes;
+std::vector<HorizontalLine> g_horizontalLines;
+std::vector<RectangleDrawing> g_rectangles;
+std::vector<TextLabel> g_textLabels;
+
+BrushStroke g_currentBrushStroke;
+RectangleDrawing g_currentRectangleDrawing;
+bool g_isDrawingRectangle = false;
+
+int g_selectedTextLabelIndex = -1;
+bool g_isMovingText = false;
+PointF g_textDragOffset;
+
+std::vector<bool> g_indicatorsEnabled(INDICATOR_COUNT, false);
+std::vector<RECT> g_indicatorButtonRects;
+int g_hoveredIndicatorButton = -1;
+
+std::vector<float> g_ema50;
+std::vector<float> g_ema100;
+std::vector<float> g_ema200;
+std::vector<float> g_vwap;
+
+size_t g_nextDrawingId = 0;
+
+float g_globalMinPrice = 0.0f;
+float g_globalMaxPrice = 0.0f;
+float g_globalPriceRange = 1.0f;
+
+
+// --- Déclarations de Fonctions ---
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+std::string GetStockDataFromBinance(const std::string& symbol, const std::string& apiKey, const std::string& interval);
+void ParseCandleData(const std::string& jsonData);
+void GenerateDummyData(int numCandles, const std::string& interval);
+std::string LoadApiKey();
+void FetchAndParseData(const std::string& symbol, const std::string& apiKey, const std::string& interval);
+void DrawCandlestickChart(Graphics& g, const RECT& rect);
+void DrawTimeframeSelector(Graphics& g, const RECT& rect);
+void DrawDrawingToolsSelector(Graphics& g, const RECT& rect);
+void DrawIndicatorsSelector(Graphics& g, const RECT& rect);
+void DrawUserDrawings(Graphics& g, const RECT& chartRect);
+void CalculateAllIndicators();
+std::vector<float> calculateEMA(int period);
+std::vector<float> calculateVWAP();
+
+// Fonctions d'aide pour la conversion de coordonnées et le hit-testing
+PointF ChartPointToScreen(ChartPoint chartPoint, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange, float scrollOffset);
+ChartPoint ScreenToChartPoint(PointF screenPoint, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange, float scrollOffset);
+bool IsPointInRect(int x, int y, const RECT& rect);
+bool IsPointOnTextLabel(PointF mousePos, const TextLabel& label, Graphics& g, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange);
+bool IsPointOnHorizontalLine(PointF mousePos, const HorizontalLine& line, float tolerance, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange);
+bool IsPointInRectangleDrawing(PointF mousePos, const RectangleDrawing& rectDraw, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange);
+bool IsPointNearBrushStroke(PointF mousePos, const BrushStroke& stroke, float tolerance, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange);
+
+
+// --- Fonctions pour la boîte de dialogue de saisie de texte personnalisée ---
+HWND g_hInputEdit = NULL; // Handle du contrôle d'édition dans la boîte de dialogue
+std::wstring g_inputDialogResult; // Variable globale pour stocker le résultat de la saisie
+
+// Procédure de fenêtre pour la boîte de dialogue de saisie personnalisée
+LRESULT CALLBACK InputDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_INITDIALOG: {
+            // Récupère le prompt et le texte par défaut passés lors de la création de la boîte de dialogue
+            std::pair<std::wstring, std::wstring>* dialogData = reinterpret_cast<std::pair<std::wstring, std::wstring>*>(lParam);
+
+            // Définit le titre de la boîte de dialogue
+            SetWindowTextW(hDlg, dialogData->first.c_str());
+
+            // Crée le contrôle d'édition (zone de texte)
+            g_hInputEdit = CreateWindowExW(
+                WS_EX_CLIENTEDGE, // Style de fenêtre étendu
+                L"EDIT",           // Classe prédéfinie pour les contrôles d'édition
+                dialogData->second.c_str(), // Texte par défaut
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, // Styles
+                10, 10, 280, 25,  // x, y, largeur, hauteur
+                hDlg,              // Fenêtre parente
+                (HMENU)1001,       // ID du contrôle
+                GetModuleHandle(NULL),
+                NULL
+            );
+
+            // Crée le bouton OK
+            CreateWindowW(
+                NULL,
+                L"OK",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                80, 45, 60, 25,
+                hDlg,
+                (HMENU)IDOK,
+                GetModuleHandle(NULL),
+                NULL
+            );
+
+            // Crée le bouton Annuler
+            CreateWindowW(
+                NULL,
+                L"Annuler",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                160, 45, 60, 25,
+                hDlg,
+                (HMENU)IDCANCEL,
+                GetModuleHandle(NULL),
+                NULL
+            );
+
+            // Définit le focus initial sur le contrôle d'édition
+            SetFocus(g_hInputEdit);
+            return TRUE; // Message géré
+        }
+        case WM_COMMAND: {
+            switch (LOWORD(wParam)) {
+                case IDOK: {
+                    // Récupère le texte du contrôle d'édition
+                    int len = GetWindowTextLengthW(g_hInputEdit);
+                    if (len > 0) {
+                        g_inputDialogResult.resize(len); // Redimensionne pour s'adapter au texte
+                        GetWindowTextW(g_hInputEdit, &g_inputDialogResult[0], len + 1); // Récupère le texte
+                    } else {
+                        g_inputDialogResult.clear(); // Chaîne vide si aucun texte n'est entré
+                    }
+                    DestroyWindow(hDlg); // Ferme la boîte de dialogue
+                    return TRUE;
+                }
+                case IDCANCEL: {
+                    g_inputDialogResult.clear(); // Efface le résultat en cas d'annulation
+                    DestroyWindow(hDlg); // Ferme la boîte de dialogue
+                    return TRUE;
+                }
+            }
+            break;
+        }
+        case WM_CLOSE: {
+            g_inputDialogResult.clear(); // Efface le résultat si la boîte de dialogue est fermée via le bouton X
+            DestroyWindow(hDlg);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+// Fonction pour afficher la boîte de dialogue de saisie personnalisée
+std::wstring GetInputTextFromUser(HWND hwnd, const std::wstring& prompt, const std::wstring& defaultText) {
+    // Enregistre la classe de fenêtre de la boîte de dialogue si ce n'est pas déjà fait
+    static bool classRegistered = false;
+    if (!classRegistered) {
+        WNDCLASSEXW wc = {0};
+        wc.cbSize = sizeof(WNDCLASSEXW);
+        wc.lpfnWndProc = InputDialogProc;
+        wc.hInstance = GetModuleHandle(NULL);
+        wc.lpszClassName = L"InputDialogClass";
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        RegisterClassExW(&wc);
+        classRegistered = true;
+    }
+
+    std::pair<std::wstring, std::wstring> dialogData = {prompt, defaultText};
+    g_inputDialogResult.clear(); // Efface le résultat précédent avant d'afficher la boîte de dialogue
+
+    // Crée la fenêtre de la boîte de dialogue (non modale pour l'instant)
+    HWND hDlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, // Cadre de dialogue, toujours au-dessus
+        L"InputDialogClass",
+        prompt.c_str(), // Texte de la barre de titre
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        (GetSystemMetrics(SM_CXSCREEN) - 300) / 2, // Centre horizontalement
+        (GetSystemMetrics(SM_CYSCREEN) - 100) / 2, // Centre verticalement
+        300, 100, // Largeur, Hauteur
+        hwnd, // Fenêtre parente
+        NULL,
+        GetModuleHandle(NULL),
+        reinterpret_cast<LPVOID>(&dialogData) // Passe les données à WM_INITDIALOG
+    );
+
+    if (!hDlg) {
+        return L""; // Échec de la création de la boîte de dialogue
+    }
+
+    // Rend la boîte de dialogue modale
+    EnableWindow(hwnd, FALSE); // Désactive la fenêtre parente
+
+    MSG msg;
+    BOOL bRet;
+    // Boucle de messages pour la boîte de dialogue modale
+    while ((bRet = GetMessage(&msg, NULL, 0, 0)) != 0) {
+        if (bRet == -1) {
+            // Gérer l'erreur
+            break;
+        }
+        // IsDialogMessage gère les messages du clavier pour les contrôles de dialogue (Tab, Entrée, Échap)
+        if (IsWindow(hDlg) && IsDialogMessage(hDlg, &msg)) {
+            // Message pour la boîte de dialogue, géré par IsDialogMessage
+        } else {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+        if (!IsWindow(hDlg)) { // La boîte de dialogue a été fermée
+            break;
+        }
+    }
+
+    EnableWindow(hwnd, TRUE); // Réactive la fenêtre parente
+    SetForegroundWindow(hwnd); // Ramène la fenêtre parente au premier plan
+    
+    return g_inputDialogResult;
+}
+
+
+/**
+ * @brief Récupère les données de bougies pour un symbole boursier donné depuis l'API Binance.
+ *
+ * @param symbol Le symbole boursier (ex: "BTCUSDT", "ETHUSDT").
+ * @param apiKey La clé API Binance (peut être vide pour les endpoints publics).
+ * @param interval L'intervalle de temps (ex: "1m", "5m", "1h", "1d").
+ * @return Une chaîne de caractères contenant la réponse JSON de l'API, ou une chaîne vide en cas d'erreur.
+ */
+std::string GetStockDataFromBinance(const std::string& symbol, const std::string& apiKey, const std::string& interval) {
+    HINTERNET hInternet = InternetOpen("BinanceClient", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    if (!hInternet) {
+        std::cerr << "Erreur : InternetOpen a échoué. Code d'erreur : " << GetLastError() << std::endl;
+        return "";
+    }
+
+    std::string url = "/api/v3/klines?symbol=" + symbol + "&interval=" + interval + "&limit=500";
+
+    HINTERNET hConnect = InternetConnectA(hInternet, "api.binance.com", INTERNET_DEFAULT_HTTPS_PORT, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!hConnect) {
+        std::cerr << "Erreur de connexion à Binance. Code d'erreur : " << GetLastError() << std::endl;
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    HINTERNET hRequest = HttpOpenRequestA(hConnect, "GET", url.c_str(), NULL, NULL, NULL, INTERNET_FLAG_SECURE, 0);
+    if (!hRequest) {
+        std::cerr << "Erreur : HttpOpenRequest a échoué. Code d'erreur : " << GetLastError() << std::endl;
+        InternetCloseHandle(hConnect);
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    if (!HttpSendRequestA(hRequest, NULL, 0, NULL, 0)) {
+        std::cerr << "Erreur lors de l'envoi de la requête : " << GetLastError() << std::endl;
+        InternetCloseHandle(hRequest);
+        InternetCloseHandle(hConnect);
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    char buffer[4096];
+    DWORD bytesRead;
+    std::ostringstream response;
+
+    while (InternetReadFile(hRequest, buffer, sizeof(buffer), &bytesRead) && bytesRead != 0) {
+        response.write(buffer, bytesRead);
+    }
+
+    InternetCloseHandle(hRequest);
+    InternetCloseHandle(hConnect);
+    InternetCloseHandle(hInternet);
+
+    return response.str();
+}
+
+/**
+ * @brief Analyse les données JSON brutes de Binance Klines et les convertit en un vecteur de bougies.
+ * Le format de Binance est un tableau de tableaux.
+ *
+ * @param jsonData La chaîne JSON à analyser.
+ */
+void ParseCandleData(const std::string& jsonData) {
+    candles.clear();
+
+    try {
+        auto j = json::parse(jsonData);
+
+        if (!j.is_array()) {
+            std::cerr << "Erreur : La réponse JSON de Binance n'est pas un tableau." << std::endl;
+            return;
+        }
+
+        std::vector<Candle> tempCandles;
+        for (const auto& kline : j) {
+            if (!kline.is_array() || kline.size() < 6) {
+                std::cerr << "Avertissement : Élément kline malformé ou incomplet." << std::endl;
+                continue;
+            }
+            try {
+                long timestampMs = kline[0].get<long>();
+                float open = std::stof(kline[1].get<std::string>());
+                float high = std::stof(kline[2].get<std::string>());
+                float low = std::stof(kline[3].get<std::string>());
+                float close = std::stof(kline[4].get<std::string>());
+                long volume = std::stol(kline[5].get<std::string>());
+
+                tempCandles.push_back(Candle{ timestampMs / 1000, open, high, low, close, volume }); // Convertir ms en secondes
+            } catch (const std::exception& inner_e) {
+                std::cerr << "Erreur lors de l'extraction des données de bougie Binance : " << inner_e.what() << std::endl;
+            }
+        }
+        candles = tempCandles;
+    } catch (const json::parse_error& e) {
+        std::cerr << "Erreur lors de l'analyse JSON (Binance) : " << e.what() << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "Erreur lors de l'analyse des données JSON (Binance générique) : " << e.what() << std::endl;
+    }
+}
+
+/**
+ * @brief Génère des données de bougies et de volume aléatoires pour le test.
+ * @param numCandles Le nombre de bougies à générer.
+ * @param interval L'intervalle de temps pour le calcul des timestamps.
+ */
+void GenerateDummyData(int numCandles, const std::string& interval) {
+    candles.clear();
+    std::mt19937 rng(std::time(nullptr));
+    std::uniform_real_distribution<float> priceDist(200.0f, 300.0f);
+    std::uniform_real_distribution<float> changeDist(-5.0f, 5.0f);
+    std::uniform_int_distribution<long> volumeDist(100000, 5000000);
+
+    float lastClose = priceDist(rng);
+    long intervalSeconds = 0;
+
+    if (interval.back() == 'm') {
+        intervalSeconds = std::stoi(interval.substr(0, interval.length() - 1)) * 60;
+    } else if (interval.back() == 'h') {
+        intervalSeconds = std::stoi(interval.substr(0, interval.length() - 1)) * 60 * 60;
+    } else if (interval.back() == 'd') {
+        intervalSeconds = std::stoi(interval.substr(0, interval.length() - 1)) * 24 * 60 * 60;
+    } else if (interval.back() == 'w') {
+        intervalSeconds = std::stoi(interval.substr(0, interval.length() - 1)) * 7 * 24 * 60 * 60;
+    } else { // Default to 5 minutes if unknown
+        intervalSeconds = 5 * 60;
+    }
+
+
+    for (int i = 0; i < numCandles; ++i) {
+        Candle c;
+        c.timestamp = std::time(nullptr) - (numCandles - 1 - i) * intervalSeconds;
+        
+        c.open = lastClose;
+        c.close = c.open + changeDist(rng);
+        c.high = std::max({c.open, c.close, c.open + std::abs(changeDist(rng) / 2.0f)});
+        c.low = std::min({c.open, c.close, c.open - std::abs(changeDist(rng) / 2.0f)});
+        c.volume = volumeDist(rng);
+
+        c.open = std::clamp(c.open, 150.0f, 350.0f);
+        c.close = std::clamp(c.close, 150.0f, 350.0f);
+        c.high = std::clamp(c.high, 150.0f, 350.0f);
+        c.low = std::clamp(c.low, 150.0f, 350.0f);
+
+        candles.push_back(c);
+        lastClose = c.close;
+    }
+    std::cerr << "Génération de " << numCandles << " bougies de données de test pour l'intervalle " << interval << "." << std::endl;
+}
+
+
+/**
+ * @brief Dessine le graphique en chandeliers sur le contexte graphique GDI+.
+ *
+ * @param g L'objet Graphics sur lequel dessiner.
+ * @param rect Le rectangle client de la fenêtre pour le graphique en chandeliers.
+ */
+void DrawCandlestickChart(Graphics& g, const RECT& rect) {
+    float margin = 40.0f;
+    float w = static_cast<float>(rect.right - rect.left) - margin * 2;
+    float h = static_cast<float>(rect.bottom - rect.top) - margin * 2;
+
+    float rawCandleWidth = w / candles.size();
+    float currentCandleWidth = rawCandleWidth * g_zoomLevel;
+
+    int startIndex = static_cast<int>(std::floor(-g_scrollOffset / currentCandleWidth));
+    int endIndex = static_cast<int>(std::ceil((w - g_scrollOffset) / currentCandleWidth));
+
+    startIndex = std::clamp(startIndex, 0, static_cast<int>(candles.size()) - 1);
+    endIndex = std::clamp(endIndex, 0, static_cast<int>(candles.size()) - 1);
+
+    if (startIndex > endIndex) {
+        return;
+    }
+
+    float maxPrice = candles[startIndex].high;
+    float minPrice = candles[startIndex].low;
+    for (int i = startIndex; i <= endIndex; ++i) {
+        if (candles[i].high > maxPrice) maxPrice = candles[i].high;
+        if (candles[i].low < minPrice) minPrice = candles[i].low;
+    }
+
+    float priceRange = maxPrice - minPrice;
+    if (priceRange == 0) priceRange = 1.0f;
+    float pricePadding = priceRange * 0.1f;
+    maxPrice += pricePadding;
+    minPrice -= pricePadding;
+    priceRange = maxPrice - minPrice;
+
+    Pen redPen(Color(255, 255, 0, 0), 1);
+    Pen greenPen(Color(255, 0, 255, 0), 1);
+    SolidBrush redBrush(Color(255, 255, 0, 0));
+    SolidBrush greenBrush(Color(255, 0, 255, 0));
+
+    for (int i = startIndex; i <= endIndex; ++i) {
+        float x = margin + (i * currentCandleWidth) + g_scrollOffset;
+
+        if (currentCandleWidth < 1.0f) continue;
+
+        float yOpen = static_cast<float>(rect.top) + margin + h * (1 - (candles[i].open - minPrice) / priceRange);
+        float yClose = static_cast<float>(rect.top) + margin + h * (1 - (candles[i].close - minPrice) / priceRange);
+        float yHigh = static_cast<float>(rect.top) + margin + h * (1 - (candles[i].high - minPrice) / priceRange);
+        float yLow = static_cast<float>(rect.top) + margin + h * (1 - (candles[i].low - minPrice) / priceRange);
+
+        Pen* pen = (candles[i].close >= candles[i].open) ? &greenPen : &redPen;
+        SolidBrush* brush = (candles[i].close >= candles[i].open) ? &greenBrush : &redBrush;
+
+        g.DrawLine(pen, PointF(x + currentCandleWidth / 2, yHigh), PointF(x + currentCandleWidth / 2, yLow));
+
+        float top = std::min(yOpen, yClose);
+        float height = abs(yClose - yOpen);
+        if (height < 1) height = 1;
+        g.FillRectangle(brush, x, top, currentCandleWidth - 1, height);
+    }
+    
+    // Dessine les axes et les étiquettes
+    Pen axisPen(Color(255, 200, 200, 200), 1);
+    
+    // Axe Y (droite)
+    g.DrawLine(&axisPen, static_cast<float>(rect.right) - margin, static_cast<float>(rect.top) + margin,
+                 static_cast<float>(rect.right) - margin, static_cast<float>(rect.bottom) - margin);
+    
+    // Axe X (bas)
+    g.DrawLine(&axisPen, margin, static_cast<float>(rect.bottom) - margin, static_cast<float>(rect.right) - margin, static_cast<float>(rect.bottom) - margin);
+
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleRegular, UnitPixel);
+    SolidBrush textBrush(Color(255, 200, 200, 200));
+
+    // Étiquettes de prix sur l'axe Y (droite)
+    StringFormat priceStringFormat;
+    priceStringFormat.SetAlignment(StringAlignmentFar);
+    int numLabelsY = 5;
+    for (int i = 0; i <= numLabelsY; ++i) {
+        float price = minPrice + (maxPrice - minPrice) * i / numLabelsY;
+        float yPos = static_cast<float>(rect.top) + margin + h * (1 - (price - minPrice) / priceRange);
+        std::wstringstream ss;
+        ss.precision(2);
+        ss << std::fixed << price;
+        std::wstring priceStr = ss.str();
+        g.DrawString(priceStr.c_str(), -1, &font, PointF(static_cast<float>(rect.right) - margin + 5, yPos - 7), &priceStringFormat, &textBrush);
+    }
+
+    // Étiquettes de temps sur l'axe X (bas)
+    int numLabelsX = 4;
+    for (int i = 0; i <= numLabelsX; ++i) {
+        int candleIndex = startIndex + (endIndex - startIndex) * i / numLabelsX;
+        if (candleIndex < 0 || candleIndex >= candles.size()) continue;
+
+        Candle currentCandle = candles[candleIndex];
+        std::time_t time = currentCandle.timestamp;
+        std::tm* tm = std::localtime(&time);
+
+        std::wstringstream ssTime;
+        // Format de date dynamique basé sur l'intervalle
+        if (g_currentInterval == "1m" || g_currentInterval == "5m" || g_currentInterval == "15m") {
+            ssTime << std::put_time(tm, L"%H:%M\n%d/%m");
+        } else if (g_currentInterval == "1h" || g_currentInterval == "4h") {
+            ssTime << std::put_time(tm, L"%d/%m %Hh");
+        } else if (g_currentInterval == "1d" || g_currentInterval == "1w") {
+            ssTime << std::put_time(tm, L"%d/%m/%Y");
+        } else { // Fallback
+            ssTime << std::put_time(tm, L"%H:%M\n%d/%m");
+        }
+        std::wstring timeStr = ssTime.str();
+
+        float xPos = margin + (candleIndex * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+        if (xPos >= margin && xPos <= static_cast<float>(rect.right) - margin) {
+            StringFormat timeStringFormat;
+            timeStringFormat.SetAlignment(StringAlignmentCenter);
+            g.DrawString(timeStr.c_str(), -1, &font, PointF(xPos, static_cast<float>(rect.bottom) - margin + 5), &timeStringFormat, &textBrush);
+        }
+    }
+
+    // Dessine les indicateurs si activés
+    Pen indicatorPen(Color(255, 255, 255, 0), 1.5f); // Jaune par défaut
+    
+    // EMA 50
+    if (g_indicatorsEnabled[INDICATOR_EMA50] && !g_ema50.empty()) {
+        indicatorPen.SetColor(Color(255, 255, 255, 0)); // Jaune
+        for (int i = startIndex; i < endIndex; ++i) {
+            if (i + 1 >= g_ema50.size()) continue; // Évite les dépassements de tableau
+            float x1 = margin + (i * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y1 = static_cast<float>(rect.top) + margin + h * (1 - (g_ema50[i] - minPrice) / priceRange);
+            float x2 = margin + ((i + 1) * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y2 = static_cast<float>(rect.top) + margin + h * (1 - (g_ema50[i+1] - minPrice) / priceRange);
+            g.DrawLine(&indicatorPen, PointF(x1, y1), PointF(x2, y2));
+        }
+    }
+    // EMA 100
+    if (g_indicatorsEnabled[INDICATOR_EMA100] && !g_ema100.empty()) {
+        indicatorPen.SetColor(Color(255, 0, 255, 255)); // Cyan
+        for (int i = startIndex; i < endIndex; ++i) {
+            if (i + 1 >= g_ema100.size()) continue;
+            float x1 = margin + (i * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y1 = static_cast<float>(rect.top) + margin + h * (1 - (g_ema100[i] - minPrice) / priceRange);
+            float x2 = margin + ((i + 1) * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y2 = static_cast<float>(rect.top) + margin + h * (1 - (g_ema100[i+1] - minPrice) / priceRange);
+            g.DrawLine(&indicatorPen, PointF(x1, y1), PointF(x2, y2));
+        }
+    }
+    // EMA 200
+    if (g_indicatorsEnabled[INDICATOR_EMA200] && !g_ema200.empty()) {
+        indicatorPen.SetColor(Color(255, 255, 0, 255)); // Magenta
+        for (int i = startIndex; i < endIndex; ++i) {
+            if (i + 1 >= g_ema200.size()) continue;
+            float x1 = margin + (i * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y1 = static_cast<float>(rect.top) + margin + h * (1 - (g_ema200[i] - minPrice) / priceRange);
+            float x2 = margin + ((i + 1) * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y2 = static_cast<float>(rect.top) + margin + h * (1 - (g_ema200[i+1] - minPrice) / priceRange);
+            g.DrawLine(&indicatorPen, PointF(x1, y1), PointF(x2, y2));
+        }
+    }
+    // VWAP
+    if (g_indicatorsEnabled[INDICATOR_VWAP] && !g_vwap.empty()) {
+        indicatorPen.SetColor(Color(255, 0, 255, 0)); // Vert vif
+        for (int i = startIndex; i < endIndex; ++i) {
+            if (i + 1 >= g_vwap.size()) continue;
+            float x1 = margin + (i * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y1 = static_cast<float>(rect.top) + margin + h * (1 - (g_vwap[i] - minPrice) / priceRange);
+            float x2 = margin + ((i + 1) * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y2 = static_cast<float>(rect.top) + margin + h * (1 - (g_vwap[i+1] - minPrice) / priceRange);
+            g.DrawLine(&indicatorPen, PointF(x1, y1), PointF(x2, y2));
+        }
+    }
+}
+
+
+/**
+ * @brief Dessine la barre de sélection des timeframes en haut de la fenêtre.
+ * @param g L'objet Graphics sur lequel dessiner.
+ * @param rect Le rectangle de la zone disponible pour les boutons.
+ */
+void DrawTimeframeSelector(Graphics& g, const RECT& rect) {
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentCenter);
+    stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+    float buttonWidth = 50.0f;
+    float buttonHeight = 25.0f;
+    float padding = 5.0f;
+    float startX = static_cast<float>(rect.left) + padding;
+    float startY = static_cast<float>(rect.top) + padding;
+
+    // Redimensionne le vecteur pour correspondre au nombre de timeframes
+    g_timeframeButtonRects.resize(g_timeframeStrings.size());
+
+    for (size_t i = 0; i < g_timeframeStrings.size(); ++i) {
+        float x = startX + i * (buttonWidth + padding);
+        RECT buttonRect = {static_cast<LONG>(x), static_cast<LONG>(startY),
+                                 static_cast<LONG>(x + buttonWidth), static_cast<LONG>(startY + buttonHeight)};
+        
+        g_timeframeButtonRects[i] = buttonRect; // Stocke la position du bouton
+
+        Color bgColor(100, 50, 50, 50); // Couleur de fond par défaut (gris foncé)
+        Color textColor(255, 200, 200, 200); // Couleur du texte par défaut (gris clair)
+
+        // Si c'est le bouton sélectionné
+        if (g_currentInterval == g_timeframeStrings[i]) {
+            bgColor = Color(255, 0, 120, 215); // Bleu vif pour sélection
+            textColor = Color(255, 255, 255, 255); // Blanc
+        }
+        // Si la souris survole le bouton
+        else if (i == g_hoveredTimeframeButton) {
+            bgColor = Color(200, 80, 80, 80); // Gris plus clair au survol
+        }
+
+        SolidBrush bgBrush(bgColor);
+        g.FillRectangle(&bgBrush, x, startY, buttonWidth, buttonHeight);
+
+        Pen borderPen(Color(255, 100, 100, 100), 1); // Bordure gris
+        g.DrawRectangle(&borderPen, x, startY, buttonWidth, buttonHeight);
+
+        SolidBrush textBrush(textColor);
+        RectF textLayoutRect(x, startY, buttonWidth, buttonHeight);
+        g.DrawString(std::wstring(g_timeframeStrings[i].begin(), g_timeframeStrings[i].end()).c_str(), -1, &font, textLayoutRect, &stringFormat, &textBrush);
+    }
+}
+
+/**
+ * @brief Dessine la barre de sélection des outils de dessin.
+ * @param g L'objet Graphics sur lequel dessiner.
+ * @param rect Le rectangle de la zone disponible pour les boutons.
+ */
+void DrawDrawingToolsSelector(Graphics& g, const RECT& rect) {
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentCenter);
+    stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+    float buttonWidth = 70.0f;
+    float buttonHeight = 25.0f;
+    float padding = 5.0f;
+    float startX = static_cast<float>(rect.left) + padding;
+    float startY = static_cast<float>(rect.top) + padding;
+
+    std::vector<std::wstring> toolNames = {L"Aucun", L"Pinceau", L"Ligne H", L"Rectangle", L"Texte", L"Supprimer"};
+    g_toolButtonRects.resize(toolNames.size());
+
+    for (size_t i = 0; i < toolNames.size(); ++i) {
+        float x = startX + i * (buttonWidth + padding);
+        RECT buttonRect = {static_cast<LONG>(x), static_cast<LONG>(startY),
+                                 static_cast<LONG>(x + buttonWidth), static_cast<LONG>(startY + buttonHeight)};
+        
+        g_toolButtonRects[i] = buttonRect; // Stocke la position du bouton
+
+        Color bgColor(100, 50, 50, 50); // Gris foncé
+        Color textColor(255, 200, 200, 200); // Gris clair
+
+        if (g_currentTool == static_cast<DrawingTool>(i)) { // Si l'outil est sélectionné
+            bgColor = Color(255, 215, 0, 0); // Rouge vif
+            textColor = Color(255, 255, 255, 255);
+        } else if (i == g_hoveredToolButton) { // Si la souris survole
+            bgColor = Color(200, 80, 80, 80);
+        }
+
+        SolidBrush bgBrush(bgColor);
+        g.FillRectangle(&bgBrush, x, startY, buttonWidth, buttonHeight);
+
+        Pen borderPen(Color(255, 100, 100, 100), 1);
+        g.DrawRectangle(&borderPen, x, startY, buttonWidth, buttonHeight);
+
+        SolidBrush textBrush(textColor);
+        RectF textLayoutRect(x, startY, buttonWidth, buttonHeight);
+        g.DrawString(toolNames[i].c_str(), -1, &font, textLayoutRect, &stringFormat, &textBrush);
+    }
+}
+
+/**
+ * @brief Dessine la barre de sélection des indicateurs.
+ * @param g L'objet Graphics sur lequel dessiner.
+ * @param rect Le rectangle de la zone disponible pour les boutons.
+ */
+void DrawIndicatorsSelector(Graphics& g, const RECT& rect) {
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentCenter);
+    stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+    float buttonWidth = 70.0f;
+    float buttonHeight = 25.0f;
+    float padding = 5.0f;
+    float startX = static_cast<float>(rect.left) + padding;
+    float startY = static_cast<float>(rect.top) + padding;
+
+    std::vector<std::wstring> indicatorNames = {L"EMA50", L"EMA100", L"EMA200", L"VWAP"};
+    g_indicatorButtonRects.resize(indicatorNames.size());
+
+    for (size_t i = 0; i < indicatorNames.size(); ++i) {
+        float x = startX + i * (buttonWidth + padding);
+        RECT buttonRect = {static_cast<LONG>(x), static_cast<LONG>(startY),
+                                 static_cast<LONG>(x + buttonWidth), static_cast<LONG>(startY + buttonHeight)};
+        
+        g_indicatorButtonRects[i] = buttonRect; // Stocke la position du bouton
+
+        Color bgColor(100, 50, 50, 50); // Gris foncé
+        Color textColor(255, 200, 200, 200); // Gris clair
+
+        if (g_indicatorsEnabled[i]) { // Si l'indicateur est activé
+            bgColor = Color(255, 0, 180, 0); // Vert vif
+            textColor = Color(255, 255, 255, 255);
+        } else if (i == g_hoveredIndicatorButton) { // Si la souris survole
+            bgColor = Color(200, 80, 80, 80);
+        }
+
+        SolidBrush bgBrush(bgColor);
+        g.FillRectangle(&bgBrush, x, startY, buttonWidth, buttonHeight);
+
+        Pen borderPen(Color(255, 100, 100, 100), 1);
+        g.DrawRectangle(&borderPen, x, startY, buttonWidth, buttonHeight);
+
+        SolidBrush textBrush(textColor);
+        RectF textLayoutRect(x, startY, buttonWidth, buttonHeight);
+        g.DrawString(indicatorNames[i].c_str(), -1, &font, textLayoutRect, &stringFormat, &textBrush);
+    }
+}
+
+
+/**
+ * @brief Dessine tous les dessins effectués par l'utilisateur.
+ * @param g L'objet Graphics sur lequel dessiner.
+ * @param chartRect Le rectangle de la zone du graphique.
+ */
+void DrawUserDrawings(Graphics& g, const RECT& chartRect) {
+    float margin = 40.0f;
+    float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+    float currentCandleWidth = (candles.empty() ? 1.0f : (w / candles.size()) * g_zoomLevel);
+    
+    // Dessine les traits de pinceau
+    for (const auto& stroke : g_brushStrokes) {
+        Pen brushPen(stroke.color, stroke.thickness);
+        std::vector<PointF> screenPoints;
+        for(const auto& cp : stroke.chartPoints) {
+            screenPoints.push_back(ChartPointToScreen(cp, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset));
+        }
+        for (size_t i = 0; i < screenPoints.size() - 1; ++i) {
+            g.DrawLine(&brushPen, screenPoints[i], screenPoints[i+1]);
+        }
+    }
+    // Dessine le trait de pinceau en cours (si l'outil est actif)
+    if (g_currentTool == TOOL_BRUSH && GetCapture() == GetActiveWindow()) { // Vérifie si l'outil pinceau est actif et la souris est capturée
+        Pen currentBrushPen(g_currentBrushStroke.color, g_currentBrushStroke.thickness);
+        std::vector<PointF> screenPoints;
+        for(const auto& cp : g_currentBrushStroke.chartPoints) {
+            screenPoints.push_back(ChartPointToScreen(cp, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset));
+        }
+        for (size_t i = 0; i < screenPoints.size() - 1; ++i) {
+            g.DrawLine(&currentBrushPen, screenPoints[i], screenPoints[i+1]);
+        }
+    }
+
+    // Dessine les lignes horizontales
+    for (const auto& line : g_horizontalLines) {
+        Pen linePen(line.color, 2);
+        float screenY = ChartPointToScreen({0, line.price}, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset).Y;
+        g.DrawLine(&linePen, margin, screenY, static_cast<float>(chartRect.right) - margin, screenY);
+    }
+
+    // Dessine les rectangles
+    for (const auto& rectDraw : g_rectangles) {
+        Pen rectPen(rectDraw.color, 2);
+        PointF screenP1 = ChartPointToScreen(rectDraw.p1_chart, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        PointF screenP2 = ChartPointToScreen(rectDraw.p2_chart, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        
+        g.DrawRectangle(&rectPen, std::min(screenP1.X, screenP2.X), std::min(screenP1.Y, screenP2.Y),
+                          std::abs(screenP1.X - screenP2.X), std::abs(screenP1.Y - screenP2.Y));
+    }
+    // Dessine le rectangle en cours
+    if (g_currentTool == TOOL_RECTANGLE && g_isDrawingRectangle && GetCapture() == GetActiveWindow()) { // Vérifie si l'outil rectangle est actif et la souris est capturée
+        Pen currentRectPen(g_currentRectangleDrawing.color, 2);
+        PointF screenP1 = ChartPointToScreen(g_currentRectangleDrawing.p1_chart, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        PointF screenP2 = ChartPointToScreen(g_currentRectangleDrawing.p2_chart, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        g.DrawRectangle(&currentRectPen, std::min(screenP1.X, screenP2.X), std::min(screenP1.Y, screenP2.Y),
+                          std::abs(screenP1.X - screenP2.X), std::abs(screenP1.Y - screenP2.Y));
+    }
+
+    // Dessine les étiquettes de texte
+    FontFamily fontFamily(L"Arial");
+    Font textFont(&fontFamily, 12, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentNear); // Alignement par défaut
+    for (const auto& label : g_textLabels) {
+        SolidBrush textBrush(label.color);
+        PointF screenPos = ChartPointToScreen(label.chartPosition, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        g.DrawString(label.text.c_str(), -1, &textFont, screenPos, &stringFormat, &textBrush);
+    }
+}
+
+
+/**
+ * @brief Calcule toutes les moyennes mobiles exponentielles (EMA).
+ */
+void CalculateAllIndicators() {
+    if (candles.empty()) {
+        g_ema50.clear();
+        g_ema100.clear();
+        g_ema200.clear();
+        g_vwap.clear();
+        return;
+    }
+
+    g_ema50 = calculateEMA(50);
+    g_ema100 = calculateEMA(100);
+    g_ema200 = calculateEMA(200);
+    g_vwap = calculateVWAP();
+}
+
+/**
+ * @brief Calcule la moyenne mobile exponentielle (EMA) pour une période donnée.
+ * @param period La période de l'EMA.
+ * @return Un vecteur de valeurs EMA.
+ */
+std::vector<float> calculateEMA(int period) {
+    std::vector<float> ema(candles.size());
+    if (candles.empty() || period <= 0 || period > candles.size()) {
+        return ema;
+    }
+
+    float multiplier = 2.0f / (period + 1);
+
+    // Calcul de la première SMA pour initialiser la première EMA
+    float sum = 0;
+    for (int i = 0; i < period; ++i) {
+        sum += candles[i].close;
+    }
+    ema[period - 1] = sum / period;
+
+    // Calcul des EMA suivantes
+    for (int i = period; i < candles.size(); ++i) {
+        ema[i] = ((candles[i].close - ema[i-1]) * multiplier) + ema[i-1];
+    }
+    return ema;
+}
+
+/**
+ * @brief Calcule le Volume Weighted Average Price (VWAP).
+ * @return Un vecteur de valeurs VWAP.
+ */
+std::vector<float> calculateVWAP() {
+    std::vector<float> vwap(candles.size());
+    if (candles.empty()) {
+        return vwap;
+    }
+
+    float cumulativeTPV = 0; // Cumulative (Typical Price * Volume)
+    long cumulativeVolume = 0; // Cumulative Volume
+
+    for (size_t i = 0; i < candles.size(); ++i) {
+        float typicalPrice = (candles[i].high + candles[i].low + candles[i].close) / 3.0f;
+        cumulativeTPV += typicalPrice * candles[i].volume;
+        cumulativeVolume += candles[i].volume;
+
+        if (cumulativeVolume > 0) {
+            vwap[i] = cumulativeTPV / cumulativeVolume;
+        } else {
+            vwap[i] = candles[i].close; // Fallback if no volume
+        }
+    }
+    return vwap;
+}
+
+
+/**
+ * @brief Fonction pour récupérer et analyser les données, puis invalider la fenêtre.
+ * @param symbol Le symbole boursier.
+ * @param apiKey La clé API.
+ * @param interval L'intervalle de temps.
+ */
+void FetchAndParseData(const std::string& symbol, const std::string& apiKey, const std::string& interval) {
+    std::string rawJson = GetStockDataFromBinance(symbol, apiKey, interval);
+    
+    if (rawJson.empty()) {
+        std::cerr << "Erreur : Impossible de récupérer les données de Binance. Tentative de génération de données de test." << std::endl;
+        GenerateDummyData(200, interval); // Génère 200 bougies de données de test
+    } else {
+        std::cerr << "Réponse JSON de Binance (tronquée) : " << rawJson.substr(0, std::min((size_t)200, rawJson.length())) << "..." << std::endl; // Limite l'affichage pour le débogage
+        
+        ParseCandleData(rawJson);
+        
+        if (candles.empty()) {
+            std::cerr << "Aucune bougie parsée depuis l'API. Tentative de génération de données de test." << std::endl;
+            GenerateDummyData(200, interval); // Génère 200 bougies de données de test
+        }
+    }
+    std::cerr << "Nombre final de bougies chargées/générées : " << candles.size() << std::endl;
+
+    // Calculer la plage de prix globale pour les dessins
+    if (!candles.empty()) {
+        g_globalMaxPrice = candles[0].high;
+        g_globalMinPrice = candles[0].low;
+        for (const auto& candle : candles) {
+            if (candle.high > g_globalMaxPrice) g_globalMaxPrice = candle.high;
+            if (candle.low < g_globalMinPrice) g_globalMinPrice = candle.low;
+        }
+        g_globalPriceRange = g_globalMaxPrice - g_globalMinPrice;
+        if (g_globalPriceRange == 0) g_globalPriceRange = 1.0f; // Éviter la division par zéro
+        // Ajouter un petit padding aussi pour les limites globales si désiré
+        float globalPadding = g_globalPriceRange * 0.1f;
+        g_globalMaxPrice += globalPadding;
+        g_globalMinPrice -= globalPadding;
+        g_globalPriceRange = g_globalMaxPrice - g_globalMinPrice; // Correction ici, doit être max - min
+        if (g_globalPriceRange == 0) g_globalPriceRange = 1.0f; // S'assurer que ce n'est pas zéro
+    } else {
+        g_globalMinPrice = 0.0f;
+        g_globalMaxPrice = 1.0f;
+        g_globalPriceRange = 1.0f;
+    }
+
+
+    // Réinitialise le scroll et le zoom après un changement de timeframe
+    g_scrollOffset = 0.0f;
+    g_zoomLevel = 1.0f;
+    g_currentTool = TOOL_NONE; // Réinitialise l'outil de dessin
+    g_isDrawingRectangle = false; // Arrête tout dessin de rectangle en cours
+    g_isMovingText = false; // Arrête tout déplacement de texte en cours
+    g_selectedTextLabelIndex = -1; // Désélectionne le texte
+
+    // Efface tous les dessins existants lors du changement de timeframe
+    g_brushStrokes.clear();
+    g_horizontalLines.clear();
+    g_rectangles.clear();
+    g_textLabels.clear();
+    g_nextDrawingId = 0; // Réinitialise l'ID pour les nouveaux dessins
+
+    // Recalcule tous les indicateurs après le chargement/génération de nouvelles données
+    CalculateAllIndicators();
+}
+
+// --- Fonctions d'aide pour la conversion de coordonnées et le hit-testing ---
+
+// Convertit un point écran en un point du graphique (index de bougie, prix)
+ChartPoint ScreenToChartPoint(PointF screenPoint, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange, float scrollOffset) {
+    float chartWidth = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+    float chartHeight = static_cast<float>(chartRect.bottom - chartRect.top) - margin * 2;
+
+    float relativeX = screenPoint.X - (static_cast<float>(chartRect.left) + margin + scrollOffset);
+    float relativeY = screenPoint.Y - (static_cast<float>(chartRect.top) + margin);
+
+    float candleIndexFloat = (relativeX / currentCandleWidth);
+    float priceFloat = globalMinPrice + globalPriceRange * (1 - (relativeY / chartHeight));
+
+    return {candleIndexFloat, priceFloat};
+}
+
+// Convertit un point du graphique (index de bougie, prix) en un point écran
+PointF ChartPointToScreen(ChartPoint chartPoint, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange, float scrollOffset) {
+    float chartWidth = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+    float chartHeight = static_cast<float>(chartRect.bottom - chartRect.top) - margin * 2;
+
+    float screenX = static_cast<float>(chartRect.left) + margin + (chartPoint.candleIndexFloat * currentCandleWidth) + scrollOffset;
+    float screenY = static_cast<float>(chartRect.top) + margin + chartHeight * (1 - (chartPoint.priceFloat - globalMinPrice) / globalPriceRange);
+    
+    return PointF(screenX, screenY);
+}
+
+
+bool IsPointInRect(int x, int y, const RECT& rect) {
+    return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+}
+
+
+// Vérifie si un point est sur une étiquette de texte (avec une tolérance)
+bool IsPointOnTextLabel(PointF mousePos, const TextLabel& label, Graphics& g, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange) {
+    FontFamily fontFamily(L"Arial");
+    Font textFont(&fontFamily, 12, FontStyleBold, UnitPixel);
+    RectF textBounds;
+    
+    // Crée un Graphics temporaire pour mesurer la chaîne
+    HDC hdc = GetDC(NULL);
+    Graphics tempG(hdc);
+    tempG.MeasureString(label.text.c_str(), -1, &textFont, PointF(0, 0), &textBounds);
+    ReleaseDC(NULL, hdc);
+
+    // Convertir la position du texte du graphique à l'écran pour le hit-testing
+    PointF screenPos = ChartPointToScreen(label.chartPosition, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset);
+
+    RectF actualBounds(screenPos.X, screenPos.Y, textBounds.Width, textBounds.Height);
+    
+    return actualBounds.Contains(mousePos);
+}
+
+// Vérifie si un point est sur une ligne horizontale (avec une tolérance verticale)
+bool IsPointOnHorizontalLine(PointF mousePos, const HorizontalLine& line, float tolerance, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange) {
+    // Convertir la position de la ligne du graphique à l'écran pour le hit-testing
+    float screenY = ChartPointToScreen({0, line.price}, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset).Y;
+    
+    // Vérifier si la souris est horizontalement dans la zone du graphique
+    float chartLeft = static_cast<float>(chartRect.left) + margin;
+    float chartRight = static_cast<float>(chartRect.right) - margin;
+
+    return mousePos.X >= chartLeft && mousePos.X <= chartRight && std::abs(mousePos.Y - screenY) <= tolerance;
+}
+
+// Vérifie si un point est dans un rectangle dessiné
+bool IsPointInRectangleDrawing(PointF mousePos, const RectangleDrawing& rectDraw, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange) {
+    PointF screenP1 = ChartPointToScreen(rectDraw.p1_chart, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset);
+    PointF screenP2 = ChartPointToScreen(rectDraw.p2_chart, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset);
+
+    RectF actualRect(std::min(screenP1.X, screenP2.X), std::min(screenP1.Y, screenP2.Y),
+                      std::abs(screenP1.X - screenP2.X), std::abs(screenP1.Y - screenP2.Y));
+    return actualRect.Contains(mousePos);
+}
+
+
+// --- NOUVELLE IMPLÉMENTATION POUR UNE MEILLEURE DÉTECTION DU PINCEAU ---
+// Vérifie si un point est près d'un trait de pinceau
+bool IsPointNearBrushStroke(PointF mousePos, const BrushStroke& stroke, float tolerance, const RECT& chartRect, float margin, float currentCandleWidth, float globalMinPrice, float globalPriceRange) {
+    if (stroke.chartPoints.size() < 2) {
+        // Un coup de pinceau doit avoir au moins deux points pour avoir un segment de ligne.
+        return false;
+    }
+
+    // Convertir tous les points du coup de pinceau en coordonnées d'écran une seule fois
+    std::vector<PointF> screenPoints;
+    for(const auto& cp : stroke.chartPoints) {
+        screenPoints.push_back(ChartPointToScreen(cp, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset));
+    }
+
+    for (size_t i = 0; i < screenPoints.size() - 1; ++i) {
+        PointF p1 = screenPoints[i];
+        PointF p2 = screenPoints[i+1];
+
+        float dx = p2.X - p1.X;
+        float dy = p2.Y - p1.Y;
+        float lenSq = dx * dx + dy * dy;
+
+        // Éviter la division par zéro pour les segments de longueur nulle
+        if (lenSq == 0) {
+            // Le point est-il sur le point de départ ?
+            if (std::sqrt(std::pow(mousePos.X - p1.X, 2) + std::pow(mousePos.Y - p1.Y, 2)) <= tolerance) {
+                return true;
+            }
+            continue;
+        }
+
+        // Calculer la projection du point de la souris sur la ligne
+        float t = ((mousePos.X - p1.X) * dx + (mousePos.Y - p1.Y) * dy) / lenSq;
+        t = std::clamp(t, 0.0f, 1.0f); // Le point projeté doit être sur le segment de ligne
+
+        // Calculer les coordonnées du point le plus proche sur le segment
+        PointF closestPoint(p1.X + t * dx, p1.Y + t * dy);
+
+        // Calculer la distance entre le point de la souris et le point le plus proche
+        float distSq = std::pow(mousePos.X - closestPoint.X, 2) + std::pow(mousePos.Y - closestPoint.Y, 2);
+        
+        if (std::sqrt(distSq) <= tolerance) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief Procédure de fenêtre principale pour gérer les messages Windows.
+ *
+ * @param hwnd Le handle de la fenêtre.
+ * @param msg Le message Windows.
+ * @param wParam Le paramètre wParam du message.
+ * @param lParam Le paramètre lParam du message.
+ * @return Le résultat du traitement du message.
+ */
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            break;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            Graphics g(hdc);
+
+            RECT clientRect;
+            GetClientRect(hwnd, &clientRect);
+
+            Bitmap backBuffer(clientRect.right, clientRect.bottom, &g);
+            Graphics* bufferGraphics = Graphics::FromImage(&backBuffer);
+            bufferGraphics->Clear(Color(255, 30, 30, 30));
+
+            // Définir les zones pour les sélecteurs et le graphique
+            int topBarHeight = 35; // Hauteur pour les timeframes
+            int secondBarHeight = 35; // Hauteur pour les outils de dessin
+            int thirdBarHeight = 35; // Hauteur pour les indicateurs
+
+            RECT timeframeSelectorRect = {clientRect.left, clientRect.top, clientRect.right, clientRect.top + topBarHeight};
+            RECT drawingToolsSelectorRect = {clientRect.left, clientRect.top + topBarHeight, clientRect.right, clientRect.top + topBarHeight + secondBarHeight};
+            RECT indicatorsSelectorRect = {clientRect.left, clientRect.top + topBarHeight + secondBarHeight, clientRect.right, clientRect.top + topBarHeight + secondBarHeight + thirdBarHeight};
+            
+            // Zone du graphique sous toutes les barres de sélection
+            RECT chartRect = {clientRect.left, clientRect.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRect.right, clientRect.bottom};
+
+            // Dessine les sélecteurs
+            DrawTimeframeSelector(*bufferGraphics, timeframeSelectorRect);
+            DrawDrawingToolsSelector(*bufferGraphics, drawingToolsSelectorRect);
+            DrawIndicatorsSelector(*bufferGraphics, indicatorsSelectorRect);
+
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            
+            float currentCandleWidth = 0.0f;
+            int startIndex = 0;
+            int endIndex = 0;
+
+            if (!candles.empty()) {
+                currentCandleWidth = (w / candles.size()) * g_zoomLevel;
+                if (currentCandleWidth < 1.0f) currentCandleWidth = 1.0f;
+
+                startIndex = static_cast<int>(std::floor(-g_scrollOffset / currentCandleWidth));
+                endIndex = static_cast<int>(std::ceil((w - g_scrollOffset) / currentCandleWidth));
+
+                startIndex = std::clamp(startIndex, 0, static_cast<int>(candles.size()) - 1);
+                endIndex = std::clamp(endIndex, 0, static_cast<int>(candles.size()) - 1);
+            }
+
+            if (candles.empty() || startIndex > endIndex) {
+                SolidBrush textBrush(Color(255, 200, 200, 200));
+                FontFamily fontFamily(L"Arial");
+                Font font(&fontFamily, 24, FontStyleRegular, UnitPixel);
+                StringFormat stringFormat;
+                stringFormat.SetAlignment(StringAlignmentCenter);
+                stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+                RectF layoutRect(static_cast<float>(chartRect.left), static_cast<float>(chartRect.top),
+                                     static_cast<float>(chartRect.right - chartRect.left), static_cast<float>(chartRect.bottom - chartRect.top));
+
+                bufferGraphics->DrawString(L"Chargement des données ou aucune donnée disponible...", -1, &font, layoutRect, &stringFormat, &textBrush);
+            } else {
+                DrawCandlestickChart(*bufferGraphics, chartRect);
+                DrawUserDrawings(*bufferGraphics, chartRect); // Appel simplifié
+
+                // Dessin du curseur (crosshair) et de l'infobulle (tooltip) - Global pour toute la fenêtre
+                if (g_hoveredCandleIndex != -1 && g_hoveredCandleIndex >= startIndex && g_hoveredCandleIndex <= endIndex) {
+                    Pen crosshairPen(Color(150, 255, 255, 255), 1);
+                    crosshairPen.SetDashStyle(DashStyleDot);
+
+                    float hoveredX = margin + (g_hoveredCandleIndex * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+                    
+                    bufferGraphics->DrawLine(&crosshairPen, hoveredX, static_cast<float>(chartRect.top), hoveredX, static_cast<float>(chartRect.bottom));
+                    bufferGraphics->DrawLine(&crosshairPen, margin, static_cast<float>(g_mouseHoverY), static_cast<float>(chartRect.right) - margin, static_cast<float>(g_mouseHoverY));
+
+                    Candle hoveredCandle = candles[g_hoveredCandleIndex];
+                    std::time_t time = hoveredCandle.timestamp;
+                    std::tm* tm = std::localtime(&time);
+
+                    std::wstringstream tooltipSs;
+                    tooltipSs << L"Date: " << std::put_time(tm, L"%d/%m/%Y %H:%M") << L"\n"
+                                     << L"O: " << std::fixed << std::setprecision(2) << hoveredCandle.open << L"\n"
+                                     << L"H: " << std::fixed << std::setprecision(2) << hoveredCandle.high << L"\n"
+                                     << L"L: " << std::fixed << std::setprecision(2) << hoveredCandle.low << L"\n"
+                                     << L"C: " << std::fixed << std::setprecision(2) << hoveredCandle.close << L"\n"
+                                     << L"V: " << hoveredCandle.volume;
+                    std::wstring tooltipStr = tooltipSs.str();
+
+                    SolidBrush tooltipBackgroundBrush(Color(200, 50, 50, 50));
+                    SolidBrush tooltipTextBrush(Color(255, 255, 255, 255));
+
+                    RectF textBounds;
+                    FontFamily fontFamily(L"Arial");
+                    Font tooltipFont(&fontFamily, 9, FontStyleRegular, UnitPixel);
+                    bufferGraphics->MeasureString(tooltipStr.c_str(), -1, &tooltipFont, PointF(0, 0), &textBounds);
+                    
+                    float tooltipWidth = textBounds.Width + 10;
+                    float tooltipHeight = textBounds.Height + 10;
+
+                    float tooltipX = hoveredX + 10;
+                    float tooltipY = static_cast<float>(g_mouseHoverY) - tooltipHeight / 2;
+
+                    if (tooltipX + tooltipWidth > chartRect.right - margin) {
+                        tooltipX = hoveredX - tooltipWidth - 10;
+                    }
+                    if (tooltipY < chartRect.top + margin) tooltipY = chartRect.top + margin;
+                    if (tooltipY + tooltipHeight > chartRect.bottom - margin) tooltipY = chartRect.bottom - margin - tooltipHeight;
+
+                    bufferGraphics->FillRectangle(&tooltipBackgroundBrush, tooltipX, tooltipY, tooltipWidth, tooltipHeight);
+                    bufferGraphics->DrawString(tooltipStr.c_str(), -1, &tooltipFont, PointF(tooltipX + 5, tooltipY + 5), &tooltipTextBrush);
+                }
+            }
+
+            g.DrawImage(&backBuffer, 0, 0);
+            delete bufferGraphics;
+            EndPaint(hwnd, &ps);
+            break;
+        }
+        case WM_SIZE:
+            InvalidateRect(hwnd, nullptr, TRUE);
+            break;
+        case WM_LBUTTONDOWN: {
+            int mouseX = LOWORD(lParam);
+            int mouseY = HIWORD(lParam);
+            PointF mousePos(static_cast<float>(mouseX), static_cast<float>(mouseY));
+
+            // Définir la zone du graphique
+            RECT clientRectForChart;
+            GetClientRect(hwnd, &clientRectForChart);
+            int topBarHeight = 35;
+            int secondBarHeight = 35;
+            int thirdBarHeight = 35;
+            RECT chartRect = {clientRectForChart.left, clientRectForChart.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRectForChart.right, clientRectForChart.bottom};
+
+            // Obtenir les paramètres du graphique pour la conversion de coordonnées
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            float currentCandleWidth = (candles.empty() ? 1.0f : (w / candles.size()) * g_zoomLevel);
+
+
+            // 1. Vérifier les clics sur les boutons de timeframe
+            for (size_t i = 0; i < g_timeframeButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_timeframeButtonRects[i])) {
+                    if (g_currentInterval != g_timeframeStrings[i]) {
+                        g_currentInterval = g_timeframeStrings[i];
+                        std::string apiKey = LoadApiKey();
+                        FetchAndParseData("BTCUSDT", apiKey, g_currentInterval);
+                        InvalidateRect(hwnd, nullptr, TRUE);
+                    }
+                    return 0; // Clic géré
+                }
+            }
+
+            // 2. Vérifier les clics sur les boutons d'outils de dessin
+            for (size_t i = 0; i < g_toolButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_toolButtonRects[i])) {
+                    g_currentTool = static_cast<DrawingTool>(i);
+                    g_isDrawingRectangle = false; // Réinitialise le dessin de rectangle
+                    g_isMovingText = false; // Arrête le déplacement de texte
+                    g_selectedTextLabelIndex = -1; // Désélectionne le texte
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    
+                    if (g_currentTool == TOOL_TEXT) {
+                        // L'outil texte est sélectionné, l'action de placer le texte se fera au clic sur le graphique
+                    } else if (g_currentTool == TOOL_DELETE) {
+                        // Le mode suppression est activé, la logique de suppression est dans la section de clic sur le graphique.
+                    }
+                    return 0; // Clic géré
+                }
+            }
+
+            // 3. Vérifier les clics sur les boutons d'indicateurs
+            for (size_t i = 0; i < g_indicatorButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_indicatorButtonRects[i])) {
+                    g_indicatorsEnabled[i] = !g_indicatorsEnabled[i]; // Basculer l'état
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0; // Clic géré
+                }
+            }
+
+            // 4. Gérer les clics dans la zone du graphique
+            if (PtInRect(&chartRect, {mouseX, mouseY})) {
+                if (g_currentTool == TOOL_BRUSH) {
+                    g_currentBrushStroke.chartPoints.clear();
+                    g_currentBrushStroke.color = Color(255, 255, 255, 255); // Blanc
+                    g_currentBrushStroke.thickness = 2.0f;
+                    g_currentBrushStroke.chartPoints.push_back(ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset));
+                    SetCapture(hwnd); // Capture la souris pour le dessin du pinceau
+                } else if (g_currentTool == TOOL_HORIZONTAL_LINE) {
+                    HorizontalLine newLine;
+                    newLine.price = ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset).priceFloat;
+                    newLine.color = Color(255, 255, 0, 255); // Magenta
+                    newLine.id = g_nextDrawingId++;
+                    g_horizontalLines.push_back(newLine);
+                    g_currentTool = TOOL_NONE; // Revenir au mode normal
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                } else if (g_currentTool == TOOL_RECTANGLE) {
+                    g_currentRectangleDrawing.p1_chart = ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                    g_currentRectangleDrawing.p2_chart = g_currentRectangleDrawing.p1_chart; // Initialiser à la même position
+                    g_currentRectangleDrawing.color = Color(255, 255, 165, 0); // Orange
+                    g_currentRectangleDrawing.id = g_nextDrawingId++;
+                    g_isDrawingRectangle = true;
+                    SetCapture(hwnd); // Capture la souris pour le dessin du rectangle
+                } else if (g_currentTool == TOOL_TEXT) {
+                    TextLabel newLabel;
+                    newLabel.chartPosition = ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                    
+                    std::wstring inputText = GetInputTextFromUser(hwnd, L"Entrez le texte de l'étiquette :", L"Texte ici");
+                    if (!inputText.empty()) {
+                        newLabel.text = inputText;
+                        newLabel.color = Color(255, 255, 255, 0); // Jaune
+                        newLabel.id = g_nextDrawingId++;
+                        g_textLabels.push_back(newLabel);
+                    }
+                    g_currentTool = TOOL_NONE;
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                } else if (g_currentTool == TOOL_DELETE) {
+                    bool deleted = false;
+                    HDC hdcTemp = GetDC(NULL);
+                    Graphics tempG(hdcTemp);
+
+                    for (int i = g_textLabels.size() - 1; i >= 0; --i) {
+                        if (IsPointOnTextLabel(mousePos, g_textLabels[i], tempG, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                            g_textLabels.erase(g_textLabels.begin() + i);
+                            deleted = true;
+                            break;
+                        }
+                    }
+                    if (deleted) { ReleaseDC(NULL, hdcTemp); InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+
+                    for (int i = g_rectangles.size() - 1; i >= 0; --i) {
+                        if (IsPointInRectangleDrawing(mousePos, g_rectangles[i], chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                            g_rectangles.erase(g_rectangles.begin() + i);
+                            deleted = true;
+                            break;
+                        }
+                    }
+                    if (deleted) { ReleaseDC(NULL, hdcTemp); InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+
+                    for (int i = g_horizontalLines.size() - 1; i >= 0; --i) {
+                        if (IsPointOnHorizontalLine(mousePos, g_horizontalLines[i], 5.0f, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) { // Tolérance de 5 pixels
+                            g_horizontalLines.erase(g_horizontalLines.begin() + i);
+                            deleted = true;
+                            break;
+                        }
+                    }
+                    if (deleted) { ReleaseDC(NULL, hdcTemp); InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+
+                    for (int i = g_brushStrokes.size() - 1; i >= 0; --i) {
+                        if (IsPointNearBrushStroke(mousePos, g_brushStrokes[i], 5.0f, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) { // Tolérance de 5 pixels
+                            g_brushStrokes.erase(g_brushStrokes.begin() + i);
+                            deleted = true;
+                            break;
+                        }
+                    }
+                    if (deleted) { ReleaseDC(NULL, hdcTemp); InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+                    
+                    ReleaseDC(NULL, hdcTemp);
+                } else if (g_currentTool == TOOL_NONE) {
+                    g_selectedTextLabelIndex = -1;
+                    HDC hdcTemp = GetDC(NULL);
+                    Graphics tempG(hdcTemp);
+                    for (size_t i = 0; i < g_textLabels.size(); ++i) {
+                        if (IsPointOnTextLabel(mousePos, g_textLabels[i], tempG, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                            g_selectedTextLabelIndex = i;
+                            g_isMovingText = true;
+                            PointF currentTextScreenPos = ChartPointToScreen(g_textLabels[i].chartPosition, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                            g_textDragOffset = PointF(mousePos.X - currentTextScreenPos.X, mousePos.Y - currentTextScreenPos.Y);
+                            SetCapture(hwnd);
+                            ReleaseDC(NULL, hdcTemp);
+                            return 0;
+                        }
+                    }
+                    ReleaseDC(NULL, hdcTemp);
+                    g_isPanning = true;
+                    g_lastMousePos.x = mouseX;
+                    g_lastMousePos.y = mouseY;
+                    SetCapture(hwnd);
+                }
+            } else {
+                g_isPanning = true;
+                g_lastMousePos.x = mouseX;
+                g_lastMousePos.y = mouseY;
+                SetCapture(hwnd);
+            }
+            break;
+        }
+        case WM_RBUTTONDOWN: {
+            int mouseX = LOWORD(lParam);
+            int mouseY = HIWORD(lParam);
+            PointF mousePos(static_cast<float>(mouseX), static_cast<float>(mouseY));
+
+            RECT clientRectForChart;
+            GetClientRect(hwnd, &clientRectForChart);
+            int topBarHeight = 35;
+            int secondBarHeight = 35;
+            int thirdBarHeight = 35;
+            RECT chartRect = {clientRectForChart.left, clientRectForChart.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRectForChart.right, clientRectForChart.bottom};
+
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            float currentCandleWidth = (candles.empty() ? 1.0f : (w / candles.size()) * g_zoomLevel);
+
+            if (g_currentTool == TOOL_NONE && PtInRect(&chartRect, {mouseX, mouseY})) {
+                HDC hdcTemp = GetDC(NULL);
+                Graphics tempG(hdcTemp);
+                for (size_t i = 0; i < g_textLabels.size(); ++i) {
+                    if (IsPointOnTextLabel(mousePos, g_textLabels[i], tempG, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                        std::wstring newText = GetInputTextFromUser(hwnd, L"Renommer l'étiquette :", g_textLabels[i].text);
+                        if (!newText.empty()) {
+                            g_textLabels[i].text = newText;
+                            InvalidateRect(hwnd, nullptr, TRUE);
+                        }
+                        ReleaseDC(NULL, hdcTemp);
+                        return 0;
+                    }
+                }
+                ReleaseDC(NULL, hdcTemp);
+            }
+            break;
+        }
+        case WM_LBUTTONUP: {
+            if (g_isDrawingRectangle) {
+                g_isDrawingRectangle = false;
+                g_rectangles.push_back(g_currentRectangleDrawing);
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, TRUE);
+            }
+            if (g_currentTool == TOOL_BRUSH && GetCapture() == hwnd) {
+                if (!g_currentBrushStroke.chartPoints.empty()) {
+                    g_currentBrushStroke.id = g_nextDrawingId++;
+                    g_brushStrokes.push_back(g_currentBrushStroke);
+                }
+                g_currentBrushStroke.chartPoints.clear();
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (g_isMovingText) {
+                g_isMovingText = false;
+                g_selectedTextLabelIndex = -1;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, TRUE);
+            }
+            g_isPanning = false;
+            ReleaseCapture();
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.hwndTrack = hwnd;
+            tme.dwFlags = TME_HOVER | TME_LEAVE;
+            TrackMouseEvent(&tme);
+
+            g_mouseHoverX = LOWORD(lParam);
+            g_mouseHoverY = HIWORD(lParam);
+
+            int oldHoveredTimeframeButton = g_hoveredTimeframeButton;
+            g_hoveredTimeframeButton = -1;
+            for (size_t i = 0; i < g_timeframeButtonRects.size(); ++i) {
+                if (IsPointInRect(LOWORD(lParam), HIWORD(lParam), g_timeframeButtonRects[i])) {
+                    g_hoveredTimeframeButton = i;
+                    break;
+                }
+            }
+            if (oldHoveredTimeframeButton != g_hoveredTimeframeButton) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+
+            int oldHoveredToolButton = g_hoveredToolButton;
+            g_hoveredToolButton = -1;
+            for (size_t i = 0; i < g_toolButtonRects.size(); ++i) {
+                if (IsPointInRect(LOWORD(lParam), HIWORD(lParam), g_toolButtonRects[i])) {
+                    g_hoveredToolButton = i;
+                    break;
+                }
+            }
+            if (oldHoveredToolButton != g_hoveredToolButton) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+
+            int oldHoveredIndicatorButton = g_hoveredIndicatorButton;
+            g_hoveredIndicatorButton = -1;
+            for (size_t i = 0; i < g_indicatorButtonRects.size(); ++i) {
+                if (IsPointInRect(LOWORD(lParam), HIWORD(lParam), g_indicatorButtonRects[i])) {
+                    g_hoveredIndicatorButton = i;
+                    break;
+                }
+            }
+            if (oldHoveredIndicatorButton != g_hoveredIndicatorButton) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+
+
+            RECT clientRectForChart;
+            GetClientRect(hwnd, &clientRectForChart);
+            int topBarHeight = 35;
+            int secondBarHeight = 35;
+            int thirdBarHeight = 35;
+            RECT chartRect = {clientRectForChart.left, clientRectForChart.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRectForChart.right, clientRectForChart.bottom};
+
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            float currentCandleWidth = (candles.empty() ? 1.0f : (w / candles.size()) * g_zoomLevel);
+            PointF mousePos(static_cast<float>(g_mouseHoverX), static_cast<float>(g_mouseHoverY));
+
+
+            if (g_isPanning) {
+                float dx = static_cast<float>(g_mouseHoverX - g_lastMousePos.x);
+                g_scrollOffset += dx;
+                g_lastMousePos = {g_mouseHoverX, g_mouseHoverY};
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (g_currentTool == TOOL_BRUSH && GetCapture() == hwnd) {
+                g_currentBrushStroke.chartPoints.push_back(ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset));
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (g_currentTool == TOOL_RECTANGLE && g_isDrawingRectangle && GetCapture() == hwnd) {
+                g_currentRectangleDrawing.p2_chart = ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (g_isMovingText && g_selectedTextLabelIndex != -1 && GetCapture() == hwnd) {
+                g_textLabels[g_selectedTextLabelIndex].chartPosition = ScreenToChartPoint(PointF(mousePos.X - g_textDragOffset.X, mousePos.Y - g_textDragOffset.Y), chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            
+            if (!candles.empty() && PtInRect(&chartRect, {g_mouseHoverX, g_mouseHoverY})) {
+                float relativeX = g_mouseHoverX - (static_cast<float>(chartRect.left) + margin + g_scrollOffset);
+                
+                int newHoveredIndex = static_cast<int>(relativeX / currentCandleWidth);
+                newHoveredIndex = std::clamp(newHoveredIndex, 0, static_cast<int>(candles.size()) - 1);
+
+                if (newHoveredIndex != g_hoveredCandleIndex) {
+                    g_hoveredCandleIndex = newHoveredIndex;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            } else {
+                if (g_hoveredCandleIndex != -1) {
+                    g_hoveredCandleIndex = -1;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            break;
+        }
+        case WM_MOUSELEAVE: {
+            g_hoveredCandleIndex = -1;
+            g_hoveredTimeframeButton = -1;
+            g_hoveredToolButton = -1;
+            g_hoveredIndicatorButton = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case WM_MOUSEWHEEL: {
+            int zDelta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float zoomFactor = 1.1f;
+
+            POINT mousePoint;
+            GetCursorPos(&mousePoint);
+            ScreenToClient(hwnd, &mousePoint);
+
+            RECT clientRect;
+            GetClientRect(hwnd, &clientRect);
+            int topBarHeight = 35;
+            int secondBarHeight = 35;
+            int thirdBarHeight = 35;
+            RECT chartRect = {clientRect.left, clientRect.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRect.right, clientRect.bottom};
+
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            
+            if (candles.empty()) break;
+
+            float oldCandleWidth = (w / candles.size()) * g_zoomLevel;
+
+            float mouseGraphX = static_cast<float>(mousePoint.x) - (static_cast<float>(chartRect.left) + margin + g_scrollOffset);
+
+            if (zDelta > 0) {
+                g_zoomLevel *= zoomFactor;
+            } else {
+                g_zoomLevel /= zoomFactor;
+            }
+
+            g_zoomLevel = std::clamp(g_zoomLevel, 0.1f, 100.0f);
+
+            float newCandleWidth = (w / candles.size()) * g_zoomLevel;
+
+            g_scrollOffset -= mouseGraphX * (newCandleWidth / oldCandleWidth - 1);
+
+            float totalChartWidth = candles.size() * newCandleWidth;
+            float maxAllowedScroll = 0.0f;
+            float minAllowedScroll = w - totalChartWidth;
+            
+            if (minAllowedScroll > maxAllowedScroll) {
+                g_scrollOffset = 0.0f;
+            } else {
+                g_scrollOffset = std::clamp(g_scrollOffset, minAllowedScroll, maxAllowedScroll);
+            }
+
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            break;
+        default:
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+    return 0;
+}
+
+/**
+ * @brief Fonction pour charger la clé API depuis un fichier "apikey.txt".
+ *
+ * @return La clé API sous forme de chaîne de caractères, ou une chaîne vide en cas d'échec.
+ */
+std::string LoadApiKey() {
+    std::ifstream file("apikey.txt");
+    if (!file) {
+        std::cerr << "Erreur : Impossible de charger la clé API depuis 'apikey.txt'. Assurez-vous que le fichier est dans le même répertoire que l'exécutable et contient votre clé Binance." << std::endl;
+        return "";
+    }
+    std::string apiKey;
+    std::getline(file, apiKey);
+    return apiKey;
+}
+
+/**
+ * @brief Point d'entrée principal de l'application Windows.
+ *
+ * @param hInstance Handle de l'instance actuelle.
+ * @param hPrevInstance Handle de l'instance précédente (toujours NULL pour les applications 32 bits).
+ * @param lpCmdLine Command line.
+ * @param nCmdShow Window display state.
+ * @return Code de sortie de l'application.
+ */
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken;
+    GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
+    std::string binanceApiKey = LoadApiKey();
+    // Appel initial pour charger les données par défaut (5m)
+    FetchAndParseData("BTCUSDT", binanceApiKey, g_currentInterval);
+
+    const TCHAR CLASS_NAME[] = TEXT("CandlestickWindow");
+    WNDCLASS wc = {};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = CLASS_NAME;
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    RegisterClass(&wc);
+
+    HWND hwnd = CreateWindowEx(
+        0,
+        CLASS_NAME,
+        TEXT("Graphique Boursier (Binance API + GDI+)"),
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        1000, 750, // Hauteur ajustée pour les 3 barres de sélection
+        nullptr, nullptr,
+        hInstance,
+        nullptr
+    );
+
+    if (!hwnd) {
+        std::cerr << "Erreur : CreateWindowEx a échoué." << std::endl;
+        GdiplusShutdown(gdiplusToken);
+        return 0;
+    }
+
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+
+    TRACKMOUSEEVENT tme;
+    tme.cbSize = sizeof(tme);
+    tme.hwndTrack = hwnd;
+    tme.dwFlags = TME_LEAVE;
+    TrackMouseEvent(&tme);
+
+    MSG msg = {};
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    GdiplusShutdown(gdiplusToken);
+    return 0;
+}

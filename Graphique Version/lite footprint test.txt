@@ -1,0 +1,226 @@
+#include <windows.h>
+#include <gdiplus.h>
+#include <iostream>
+#include <vector>
+#include <string>
+#include <sstream>
+#include <iomanip>
+#include <cstdlib>
+#include <ctime>
+#include <algorithm> // Pour std::max
+
+using namespace std;
+using namespace Gdiplus;
+
+// Déclaration globale pour l'instance de l'application
+HINSTANCE hInstanceGlobal;
+
+// Structure pour stocker les données de la bougie (niveau de prix, volume d'achat, volume de vente)
+struct CandleData {
+    float price;        // Niveau de prix (par exemple, 10.01, 10.02, ...)
+    long buyVolume;     // Volume d'achat
+    long sellVolume;    // Volume de vente
+};
+
+// Stocke les données de plusieurs bougies
+std::vector<std::vector<CandleData>> footprintData;
+
+// Fonction pour générer des données fictives pour plusieurs bougies
+void GenerateFakeData() {
+    srand(static_cast<unsigned int>(time(0)));  // Initialiser le générateur de nombres aléatoires
+
+    footprintData.clear(); // Effacer les anciennes données
+    int numCandles = 2; // Nombre de bougies distinctes à afficher
+
+    for (int j = 0; j < numCandles; ++j) {
+        std::vector<CandleData> singleCandle;
+        // Générer 15 niveaux de prix par bougie
+        for (float price = 100.15f; price >= 100.01f; price -= 0.01f) {
+            CandleData data;
+            data.price = price;
+            data.buyVolume = rand() % 500 + 50;
+            data.sellVolume = rand() % 500 + 50;
+            singleCandle.push_back(data);
+        }
+        footprintData.push_back(singleCandle);
+    }
+}
+
+// Fonction pour dessiner le graphique "footprint"
+void DrawFootprint(Graphics& g, const RECT& rect) {
+    g.Clear(Color(0, 0, 0));  // Fond noir
+
+    if (footprintData.empty()) {
+        SolidBrush whiteBrush(Color(255, 255, 255));
+        FontFamily fontFamily(L"Arial");
+        Font font(&fontFamily, 24, FontStyleRegular, UnitPixel);
+        std::wstring message = L"Pas de données disponibles.";
+        g.DrawString(message.c_str(), -1, &font, PointF(10, 10), &whiteBrush);
+        return;
+    }
+
+    float margin = 40.0f;
+    float graphWidth = (rect.right - rect.left) - margin * 2;
+    float graphHeight = (rect.bottom - rect.top) - margin * 2;
+
+    float candleSpacing = 20.0f; // Espacement entre chaque bougie
+    float candleWidth = (graphWidth - (footprintData.size() - 1) * candleSpacing) / footprintData.size();
+    
+    // Ajuster la taille de la bougie si nécessaire pour éviter un débordement
+    if (candleWidth < 100) candleWidth = 100;
+    
+    float priceLabelWidth = 50.0f; // Espace pour l'étiquette de prix à droite
+    float volumeZoneWidth = (candleWidth - priceLabelWidth) / 2.0f;
+    float centralBarWidth = 4.0f; // Largeur de la barre centrale
+
+    // Pinceaux et stylos
+    SolidBrush whiteBrush(Color(255, 255, 255));
+    // Couleurs demandées : rouge foncé, vert foncé, vert clair, rouge vif
+    SolidBrush darkGreenBrush(Color(0, 128, 0));
+    SolidBrush darkRedBrush(Color(139, 0, 0));
+    SolidBrush lightGreenBrush(Color(0, 255, 0));
+    SolidBrush brightRedBrush(Color(255, 0, 0));
+    Pen whitePen(Color(255, 255, 255), 1.0f);
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleRegular, UnitPixel);
+    
+    // Trouver le volume maximum global pour ajuster la largeur des barres de couleur
+    long maxGlobalVolume = 0;
+    for (const auto& candle : footprintData) {
+        for (const auto& data : candle) {
+            maxGlobalVolume = std::max({maxGlobalVolume, data.buyVolume, data.sellVolume});
+        }
+    }
+    
+    // Dessiner chaque bougie
+    for (size_t i = 0; i < footprintData.size(); ++i) {
+        const auto& candles = footprintData[i];
+        if (candles.empty()) continue;
+
+        float xStart = margin + i * (candleWidth + candleSpacing);
+        float candleCellHeight = graphHeight / candles.size();
+
+        for (size_t j = 0; j < candles.size(); ++j) {
+            const auto& data = candles[j];
+            float yPosition = margin + j * candleCellHeight;
+
+            // --- Calcul des positions et largeurs ---
+            float centerLineX = xStart + candleWidth / 2.0f;
+            
+            float sellZoneWidth = (float)data.sellVolume / maxGlobalVolume * (volumeZoneWidth - centralBarWidth/2.0f);
+            float buyZoneWidth = (float)data.buyVolume / maxGlobalVolume * (volumeZoneWidth - centralBarWidth/2.0f);
+
+            // --- Dessiner les lignes de grille ---
+            g.DrawLine(&whitePen, xStart, yPosition, xStart + candleWidth, yPosition); // Ligne horizontale du haut
+            if (j == candles.size() - 1) {
+                g.DrawLine(&whitePen, xStart, yPosition + candleCellHeight, xStart + candleWidth, yPosition + candleCellHeight); // Ligne du bas
+            }
+            g.DrawLine(&whitePen, xStart, yPosition, xStart, yPosition + candleCellHeight); // Ligne verticale de gauche
+            g.DrawLine(&whitePen, xStart + candleWidth, yPosition, xStart + candleWidth, yPosition + candleCellHeight); // Ligne verticale de droite
+            
+            // --- Dessiner les zones de volume colorées (rouge foncé et vert foncé) ---
+            g.FillRectangle(&darkRedBrush, centerLineX - centralBarWidth/2.0f - sellZoneWidth, yPosition + 1, sellZoneWidth, candleCellHeight - 2);
+            g.FillRectangle(&darkGreenBrush, centerLineX + centralBarWidth/2.0f, yPosition + 1, buyZoneWidth, candleCellHeight - 2);
+
+            // --- Dessiner la barre de remplissage centrale (vert clair ou rouge vif) ---
+            SolidBrush* centralBrush = (data.buyVolume > data.sellVolume) ? &lightGreenBrush : &brightRedBrush;
+            g.FillRectangle(centralBrush, centerLineX - centralBarWidth/2.0f, yPosition + 1, centralBarWidth, candleCellHeight - 2);
+            
+            // --- Ajouter les étiquettes de volume et de prix ---
+            wostringstream buyVolumeText, sellVolumeText, priceText;
+            buyVolumeText << data.buyVolume;
+            sellVolumeText << data.sellVolume;
+            priceText << fixed << setprecision(2) << data.price;
+
+            // Mesurer le texte pour un placement précis et centré
+            RectF rectBuy, rectSell;
+            g.MeasureString(buyVolumeText.str().c_str(), -1, &font, PointF(0,0), &rectBuy);
+            g.MeasureString(sellVolumeText.str().c_str(), -1, &font, PointF(0,0), &rectSell);
+            
+            // Dessiner les textes des volumes dans les zones colorées
+            float textY = yPosition + (candleCellHeight - rectBuy.Height) / 2.0f;
+            g.DrawString(sellVolumeText.str().c_str(), -1, &font, PointF(centerLineX - centralBarWidth/2.0f - sellZoneWidth + (sellZoneWidth - rectSell.Width)/2.0f, textY), &whiteBrush);
+            g.DrawString(buyVolumeText.str().c_str(), -1, &font, PointF(centerLineX + centralBarWidth/2.0f + (buyZoneWidth - rectBuy.Width)/2.0f, textY), &whiteBrush);
+
+            // Dessiner le prix
+            g.DrawString(priceText.str().c_str(), -1, &font, PointF(xStart + candleWidth + 5, yPosition + (candleCellHeight - font.GetHeight(g.GetDpiY())) / 2.0f), &whiteBrush);
+        }
+    }
+}
+
+// Fonction de la fenêtre pour gérer les messages
+LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            // Créer le bouton
+            CreateWindowW(L"BUTTON", L"Générer données",
+                WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON,
+                10, 10, 150, 30, hwnd, (HMENU)1, hInstanceGlobal, NULL);
+            break;
+        }
+        case WM_COMMAND: {
+            if (LOWORD(wParam) == 1) {
+                GenerateFakeData();
+                InvalidateRect(hwnd, NULL, TRUE);
+            }
+            break;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            Graphics g(hdc);
+
+            RECT clientRect;
+            GetClientRect(hwnd, &clientRect);
+
+            DrawFootprint(g, clientRect);
+
+            EndPaint(hwnd, &ps);
+            break;
+        }
+        case WM_SIZE: {
+            InvalidateRect(hwnd, NULL, TRUE);
+            break;
+        }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            break;
+        default:
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+    return 0;
+}
+
+int main() {
+    GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken;
+    GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
+    const TCHAR CLASS_NAME[] = TEXT("FootprintGraph");
+    WNDCLASS wc = {};
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = GetModuleHandle(nullptr);
+    wc.lpszClassName = CLASS_NAME;
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    RegisterClass(&wc);
+
+    HWND hwnd = CreateWindowEx(0, CLASS_NAME, TEXT("Footprint Graph"),
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr, wc.hInstance, nullptr);
+
+    if (!hwnd) {
+        cerr << "Erreur de création de la fenêtre" << endl;
+        return 1;
+    }
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    GdiplusShutdown(gdiplusToken);
+    return 0;
+}

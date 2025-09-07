@@ -1,0 +1,102 @@
+#include <iostream>
+#include <vector>
+#include <string>
+#include <optional>
+#include <algorithm>
+
+constexpr size_t DEFAULT_BUFFER_SIZE = 900;
+
+struct TradeDisplay {
+    std::string time_str;
+    float price;
+    float qty;
+    bool is_sell;
+};
+
+enum class StackedBarRatio {
+    Count,
+    AverageSize,
+    Volume
+};
+
+struct Config {
+    float trade_size_filter = 0.0f;
+    size_t buffer_filter = DEFAULT_BUFFER_SIZE;
+    StackedBarRatio stacked_bar_ratio = StackedBarRatio::Count;
+};
+
+// Helper function to calculate ratios
+std::optional<std::pair<float, float>> calculate_ratio(StackedBarRatio ratio, const std::vector<TradeDisplay>& trades) {
+    switch (ratio) {
+        case StackedBarRatio::Count: {
+            int buy_count = 0, sell_count = 0;
+            for (const auto& t : trades) {
+                if (t.is_sell)
+                    ++sell_count;
+                else
+                    ++buy_count;
+            }
+            int total_count = buy_count + sell_count;
+            if (total_count == 0) return std::nullopt;
+            return std::make_pair(static_cast<float>(buy_count) / total_count,
+                                  static_cast<float>(sell_count) / total_count);
+        }
+        case StackedBarRatio::AverageSize: {
+            float buy_volume = 0.0f, sell_volume = 0.0f;
+            int buy_count = 0, sell_count = 0;
+            for (const auto& t : trades) {
+                if (t.is_sell) {
+                    sell_volume += t.qty;
+                    ++sell_count;
+                } else {
+                    buy_volume += t.qty;
+                    ++buy_count;
+                }
+            }
+            float avg_buy_size = buy_count > 0 ? buy_volume / buy_count : 0.0f;
+            float avg_sell_size = sell_count > 0 ? sell_volume / sell_count : 0.0f;
+            float total_avg_size = avg_buy_size + avg_sell_size;
+            if (total_avg_size == 0.0f) return std::nullopt;
+            return std::make_pair(avg_buy_size / total_avg_size, avg_sell_size / total_avg_size);
+        }
+        case StackedBarRatio::Volume: {
+            float buy_volume = 0.0f, sell_volume = 0.0f;
+            for (const auto& t : trades) {
+                if (t.is_sell) sell_volume += t.qty;
+                else buy_volume += t.qty;
+            }
+            float total_volume = buy_volume + sell_volume;
+            if (total_volume == 0.0f) return std::nullopt;
+            float volume_imbalance = (buy_volume - sell_volume) / total_volume;
+            float buy_ratio = (1.0f + volume_imbalance) / 2.0f;
+            return std::make_pair(buy_ratio, 1.0f - buy_ratio);
+        }
+    }
+    return std::nullopt;
+}
+
+// Display function for enum
+std::string to_string(StackedBarRatio ratio) {
+    switch (ratio) {
+        case StackedBarRatio::Count: return "Count";
+        case StackedBarRatio::AverageSize: return "Average Size";
+        case StackedBarRatio::Volume: return "Volume";
+    }
+    return "";
+}
+
+// Example usage
+int main() {
+    std::vector<TradeDisplay> trades = {
+        {"10:00", 100.5, 2.0, false},
+        {"10:01", 101.0, 3.0, true},
+        {"10:02", 100.8, 1.5, false}
+    };
+
+    auto result = calculate_ratio(StackedBarRatio::Count, trades);
+    if (result) {
+        std::cout << "Buy ratio: " << result->first << ", Sell ratio: " << result->second << "\n";
+    } else {
+        std::cout << "No trades to calculate ratio.\n";
+    }
+}

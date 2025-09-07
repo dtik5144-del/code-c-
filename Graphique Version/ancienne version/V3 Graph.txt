@@ -1,0 +1,712 @@
+#include <windows.h>    // Pour les fonctions Windows API (HWND, MSG, etc.)
+#include <gdiplus.h>    // Pour les fonctions de dessin GDI+
+#include <wininet.h>    // Pour les fonctions de communication HTTP (InternetOpen, HttpOpenRequest, etc.)
+#include <vector>       // Pour std::vector
+#include <string>       // Pour std::string
+#include <sstream>      // Pour std::ostringstream, std::wstringstream
+#include <iostream>     // Pour std::cerr
+#include <algorithm>    // Pour std::min_element, std::max_element, std::clamp
+#include <ctime>        // Pour std::time_t, std::time, std::tm, std::mktime
+#include <fstream>      // Pour std::ifstream (charger l'API Key depuis un fichier)
+#include <iomanip>      // Pour std::put_time
+#include <cmath>        // Pour std::abs
+#include <random>       // Pour std::mt19937, std::uniform_real_distribution (génération de données aléatoires)
+
+#include "json.hpp"     // Inclut la bibliothèque JSON de nlohmann/json
+
+// Lie les bibliothèques nécessaires
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "wininet.lib")
+
+// Alias pour la bibliothèque JSON
+using json = nlohmann::json;
+// Utilise l'espace de noms Gdiplus pour simplifier l'accès aux classes GDI+
+using namespace Gdiplus;
+
+// Structure pour représenter une bougie (candlestick)
+struct Candle {
+    long timestamp; // Horodatage Unix de la bougie
+    float open, high, low, close; // Prix d'ouverture, le plus haut, le plus bas, et de clôture
+    long volume;    // Volume de transactions pour cette bougie (conservé pour le parsing et l'infobulle)
+};
+
+// Vecteur global pour stocker les données des bougies
+std::vector<Candle> candles;
+
+// Variables globales pour l'interaction graphique
+float g_scrollOffset = 0.0f; // Décalage horizontal du graphique (pour le panning)
+float g_zoomLevel = 1.0f;    // Niveau de zoom (1.0 = taille normale, >1.0 = zoom in)
+bool g_isPanning = false;    // Indique si l'utilisateur est en train de faire un panning
+POINT g_lastMousePos;        // Dernière position de la souris pour le calcul du panning
+int g_mouseHoverX = -1;      // Position X de la souris pour le curseur
+int g_mouseHoverY = -1;      // Position Y de la souris pour le curseur
+int g_hoveredCandleIndex = -1; // Index de la bougie survolée par la souris
+
+// Déclarations de fonctions (pour l'ordre de compilation)
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+std::string GetStockDataFromAlphaVantage(const std::string& symbol, const std::string& apiKey);
+void ParseCandleData(const std::string& jsonData);
+// CORRECTION ICI : La déclaration de la fonction doit correspondre à son appel
+void DrawCandlestickChart(Graphics& g, const RECT& rect, int startIndex, int endIndex, float currentCandleWidth, float margin); 
+std::string LoadApiKey();
+void GenerateDummyData(int numCandles); // Fonction pour générer des données de test
+
+
+/**
+ * @brief Récupère les données de bougies pour un symbole boursier donné depuis l'API Alpha Vantage.
+ *
+ * @param symbol Le symbole boursier (ex: "IBM", "AAPL").
+ * @param apiKey La clé API Alpha Vantage.
+ * @return Une chaîne de caractères contenant la réponse JSON de l'API, ou une chaîne vide en cas d'erreur.
+ */
+std::string GetStockDataFromAlphaVantage(const std::string& symbol, const std::string& apiKey) {
+    // Initialise WinINet
+    HINTERNET hInternet = InternetOpen("AlphaVantageClient", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    if (!hInternet) {
+        std::cerr << "Erreur : InternetOpen a échoué. Code d'erreur : " << GetLastError() << std::endl;
+        return "";
+    }
+
+    // Construit l'URL de la requête pour l'API Alpha Vantage (données intraday 5 minutes)
+    // outputsize=full pour obtenir plus de données historiques (jusqu'à 2 jours pour les comptes gratuits)
+    std::string url = "/query?function=TIME_SERIES_INTRADAY&symbol=" + symbol +
+                      "&interval=5min&outputsize=full&apikey=" + apiKey;
+
+    // Se connecte au serveur Alpha Vantage via HTTPS
+    HINTERNET hConnect = InternetConnectA(hInternet, "www.alphavantage.co", INTERNET_DEFAULT_HTTPS_PORT, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!hConnect) {
+        std::cerr << "Erreur de connexion à Alpha Vantage. Code d'erreur : " << GetLastError() << std::endl;
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    // Ouvre une requête HTTP GET
+    HINTERNET hRequest = HttpOpenRequestA(hConnect, "GET", url.c_str(), NULL, NULL, NULL, INTERNET_FLAG_SECURE, 0); // INTERNET_FLAG_SECURE pour HTTPS
+    if (!hRequest) {
+        std::cerr << "Erreur : HttpOpenRequest a échoué. Code d'erreur : " << GetLastError() << std::endl;
+        InternetCloseHandle(hConnect);
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    // Envoie la requête HTTP
+    if (!HttpSendRequestA(hRequest, NULL, 0, NULL, 0)) {
+        std::cerr << "Erreur lors de l'envoi de la requête : " << GetLastError() << std::endl;
+        InternetCloseHandle(hRequest);
+        InternetCloseHandle(hConnect);
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    // Lit la réponse de l'API
+    char buffer[4096]; // Tampon pour lire les données
+    DWORD bytesRead;   // Nombre d'octets lus
+    std::ostringstream response; // Flux pour accumuler la réponse
+
+    while (InternetReadFile(hRequest, buffer, sizeof(buffer), &bytesRead) && bytesRead != 0) {
+        response.write(buffer, bytesRead);
+    }
+
+    // Ferme les handles WinINet
+    InternetCloseHandle(hRequest);
+    InternetCloseHandle(hConnect);
+    InternetCloseHandle(hInternet);
+
+    return response.str(); // Retourne la réponse JSON
+}
+
+/**
+ * @brief Analyse les données JSON brutes d'Alpha Vantage et les convertit en un vecteur de bougies.
+ *
+ * @param jsonData La chaîne JSON à analyser.
+ */
+void ParseCandleData(const std::string& jsonData) {
+    candles.clear(); // Efface les anciennes données
+
+    try {
+        auto j = json::parse(jsonData); // Parse la chaîne JSON
+
+        // Vérifie si l'API a renvoyé un message d'erreur (souvent "Error Message" ou "Note")
+        if (j.contains("Error Message")) {
+            std::cerr << "Erreur de l'API Alpha Vantage : " << j["Error Message"].get<std::string>() << std::endl;
+            return;
+        }
+        if (j.contains("Note")) {
+            std::cerr << "Note de l'API Alpha Vantage : " << j["Note"].get<std::string>() << std::endl;
+            // Peut continuer si c'est juste une note d'information, mais souvent cela indique une limite de taux
+            // Dans ce cas, nous arrêtons l'analyse car il n'y aura pas de données de bougies.
+            return; 
+        }
+
+        // Accède à la section des séries temporelles
+        std::string timeSeriesKey = "Time Series (5min)"; // Clé spécifique pour les données 5min
+        if (!j.contains(timeSeriesKey)) {
+            std::cerr << "Erreur : La réponse JSON d'Alpha Vantage ne contient pas la clé '" << timeSeriesKey << "'." << std::endl;
+            return;
+        }
+
+        const auto& timeSeries = j[timeSeriesKey];
+
+        // Parcourt les données en ordre chronologique inverse pour les ajouter au vecteur (plus récent en premier si désiré, ou l'inverse)
+        // Alpha Vantage renvoie les données du plus récent au plus ancien, nous voulons les afficher du plus ancien au plus récent.
+        std::vector<Candle> tempCandles;
+        for (auto it = timeSeries.rbegin(); it != timeSeries.rend(); ++it) {
+            try {
+                // Le nom de la clé est l'horodatage (ex: "2023-10-27 16:00:00")
+                std::string timestampStr = it.key();
+                
+                // Convertit la chaîne de temps en timestamp Unix
+                std::tm t = {};
+                std::istringstream ss(timestampStr);
+                // Utilise std::get_time pour parser la date et l'heure
+                ss >> std::get_time(&t, "%Y-%m-%d %H:%M:%S");
+                if (ss.fail()) {
+                    std::cerr << "Erreur de parsing de la date : " << timestampStr << std::endl;
+                    continue; // Passe à la prochaine bougie si la date est mal formatée
+                }
+                long timestamp = std::mktime(&t); // Convertit tm en time_t (long)
+
+                // Extrait les prix et le volume. Les valeurs sont des chaînes de caractères, il faut les convertir.
+                float open = std::stof(it.value()["1. open"].get<std::string>());
+                float high = std::stof(it.value()["2. high"].get<std::string>());
+                float low = std::stof(it.value()["3. low"].get<std::string>());
+                float close = std::stof(it.value()["4. close"].get<std::string>());
+                long volume = std::stol(it.value()["5. volume"].get<std::string>()); // Convertit en long pour le volume
+
+                tempCandles.push_back(Candle{ timestamp, open, high, low, close, volume });
+            } catch (const std::exception& inner_e) {
+                std::cerr << "Erreur lors de l'extraction des données de bougie pour " << it.key() << " : " << inner_e.what() << std::endl;
+            }
+        }
+        candles = tempCandles; // Affecte les bougies temporaires au vecteur global
+    } catch (const json::parse_error& e) {
+        std::cerr << "Erreur lors de l'analyse JSON : " << e.what() << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "Erreur lors de l'analyse des données JSON (générique) : " << e.what() << std::endl;
+    }
+}
+
+/**
+ * @brief Génère des données de bougies et de volume aléatoires pour le test.
+ * @param numCandles Le nombre de bougies à générer.
+ */
+void GenerateDummyData(int numCandles) {
+    candles.clear();
+    std::mt19937 rng(std::time(nullptr)); // Générateur de nombres aléatoires
+    std::uniform_real_distribution<float> priceDist(200.0f, 300.0f); // Distribution pour les prix
+    std::uniform_real_distribution<float> changeDist(-5.0f, 5.0f); // Distribution pour les changements de prix
+    std::uniform_int_distribution<long> volumeDist(100000, 5000000); // Distribution pour le volume
+
+    float lastClose = priceDist(rng); // Prix de clôture initial
+
+    for (int i = 0; i < numCandles; ++i) {
+        Candle c;
+        c.timestamp = std::time(nullptr) - (numCandles - 1 - i) * 5 * 60; // 5 minutes d'intervalle
+        
+        c.open = lastClose;
+        c.close = c.open + changeDist(rng);
+        c.high = std::max({c.open, c.close, c.open + std::abs(changeDist(rng) / 2.0f)});
+        c.low = std::min({c.open, c.close, c.open - std::abs(changeDist(rng) / 2.0f)});
+        c.volume = volumeDist(rng);
+
+        // Assurer que les prix restent dans une plage raisonnable
+        c.open = std::clamp(c.open, 150.0f, 350.0f);
+        c.close = std::clamp(c.close, 150.0f, 350.0f);
+        c.high = std::clamp(c.high, 150.0f, 350.0f);
+        c.low = std::clamp(c.low, 150.0f, 350.0f);
+
+        candles.push_back(c);
+        lastClose = c.close;
+    }
+    std::cerr << "Génération de " << numCandles << " bougies de données de test." << std::endl;
+}
+
+
+/**
+ * @brief Dessine le graphique en chandeliers sur le contexte graphique GDI+.
+ *
+ * @param g L'objet Graphics sur lequel dessiner.
+ * @param rect Le rectangle client de la fenêtre pour le graphique en chandeliers.
+ */
+void DrawCandlestickChart(Graphics& g, const RECT& rect) {
+    // Cette fonction ne dessine rien si candles est vide ou si la plage est invalide.
+    // La vérification est faite dans WM_PAINT avant l'appel.
+
+    float margin = 40.0f; // Marge autour du graphique
+    float w = static_cast<float>(rect.right - rect.left) - margin * 2; // Largeur de la zone de dessin
+    float h = static_cast<float>(rect.bottom - rect.top) - margin * 2; // Hauteur de la zone de dessin
+
+    // Calcul de la largeur de chaque bougie en fonction du zoom
+    float rawCandleWidth = w / candles.size();
+    float currentCandleWidth = rawCandleWidth * g_zoomLevel;
+
+    // Détermine la plage de bougies visible en fonction du scroll et du zoom
+    int startIndex = static_cast<int>(std::floor(-g_scrollOffset / currentCandleWidth));
+    int endIndex = static_cast<int>(std::ceil((w - g_scrollOffset) / currentCandleWidth));
+
+    // Clamp les indices pour rester dans les limites du vecteur de bougies
+    startIndex = std::clamp(startIndex, 0, static_cast<int>(candles.size()) - 1);
+    endIndex = std::clamp(endIndex, 0, static_cast<int>(candles.size()) - 1);
+
+    if (startIndex > endIndex) { // Cas où aucune bougie n'est visible
+        return;
+    }
+
+    // Trouve les prix maximum et minimum pour la mise à l'échelle verticale dans la plage visible
+    float maxPrice = candles[startIndex].high;
+    float minPrice = candles[startIndex].low;
+    for (int i = startIndex; i <= endIndex; ++i) { // Itère UNIQUEMENT sur les bougies visibles
+        if (candles[i].high > maxPrice) maxPrice = candles[i].high;
+        if (candles[i].low < minPrice) minPrice = candles[i].low;
+    }
+
+    // Ajoute un petit padding aux prix min/max pour éviter que les bougies ne touchent les bords
+    float priceRange = maxPrice - minPrice;
+    if (priceRange == 0) priceRange = 1.0f; // Évite la division par zéro si tous les prix sont identiques
+    float pricePadding = priceRange * 0.1f; // 10% de la plage de prix
+    maxPrice += pricePadding;
+    minPrice -= pricePadding;
+    priceRange = maxPrice - minPrice; // Recalcule après padding
+
+    // Définit les stylos et les brosses pour les bougies haussières (vertes) et baissières (rouges)
+    // Les couleurs sont en ARGB (Alpha, Rouge, Vert, Bleu)
+    Pen redPen(Color(255, 255, 0, 0), 1);   // Rouge pour les bougies baissières
+    Pen greenPen(Color(255, 0, 255, 0), 1); // Vert pour les bougies haussières
+    SolidBrush redBrush(Color(255, 255, 0, 0));
+    SolidBrush greenBrush(Color(255, 0, 255, 0));
+
+    // Dessine les bougies visibles
+    for (int i = startIndex; i <= endIndex; ++i) {
+        // Calcule la position X de la bougie, en tenant compte du scroll et du zoom
+        float x = margin + (i * currentCandleWidth) + g_scrollOffset;
+
+        // Si la bougie est trop petite pour être dessinée, on la saute
+        if (currentCandleWidth < 1.0f) continue;
+
+        // Calcule les positions Y pour l'ouverture, la clôture, le plus haut et le plus bas
+        // La formule (1 - (price - minPrice) / priceRange) inverse la coordonnée Y pour que les prix plus élevés soient en haut
+        float yOpen = static_cast<float>(rect.top) + margin + h * (1 - (candles[i].open - minPrice) / priceRange);
+        float yClose = static_cast<float>(rect.top) + margin + h * (1 - (candles[i].close - minPrice) / priceRange);
+        float yHigh = static_cast<float>(rect.top) + margin + h * (1 - (candles[i].high - minPrice) / priceRange);
+        float yLow = static_cast<float>(rect.top) + margin + h * (1 - (candles[i].low - minPrice) / priceRange);
+
+        // Détermine si la bougie est haussière ou baissière
+        Pen* pen = (candles[i].close >= candles[i].open) ? &greenPen : &redPen;
+        SolidBrush* brush = (candles[i].close >= candles[i].open) ? &greenBrush : &redBrush;
+
+        // Dessine la mèche (du plus haut au plus bas)
+        g.DrawLine(pen, PointF(x + currentCandleWidth / 2, yHigh), PointF(x + currentCandleWidth / 2, yLow));
+
+        // Dessine le corps de la bougie
+        float top = std::min(yOpen, yClose);
+        float height = abs(yClose - yOpen);
+        // Assure une hauteur minimale pour le corps si open == close
+        if (height < 1) height = 1; 
+        g.FillRectangle(brush, x, top, currentCandleWidth - 1, height);
+    }
+    
+    // Dessine les axes et les étiquettes de prix sur l'axe Y (gauche)
+    Pen axisPen(Color(255, 200, 200, 200), 1); // Couleur des axes (gris clair)
+    g.DrawLine(&axisPen, margin, static_cast<float>(rect.top) + margin, margin, static_cast<float>(rect.bottom) - margin); // Axe Y (gauche)
+    // Axe X (bas)
+    g.DrawLine(&axisPen, margin, static_cast<float>(rect.bottom) - margin, margin + w, static_cast<float>(rect.bottom) - margin);
+
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleRegular, UnitPixel);
+    SolidBrush textBrush(Color(255, 200, 200, 200));
+
+    // Dessine quelques étiquettes de prix
+    int numLabelsY = 5;
+    for (int i = 0; i <= numLabelsY; ++i) {
+        float price = minPrice + (maxPrice - minPrice) * i / numLabelsY;
+        float yPos = static_cast<float>(rect.top) + margin + h * (1 - (price - minPrice) / priceRange);
+        std::wstringstream ss;
+        ss.precision(2);
+        ss << std::fixed << price;
+        std::wstring priceStr = ss.str();
+        g.DrawString(priceStr.c_str(), -1, &font, PointF(margin - 35, yPos - 7), &textBrush);
+    }
+
+    // Étiquettes de temps sur l'axe X (bas)
+    int numLabelsX = 4; // Par exemple, 4 étiquettes de temps
+    for (int i = 0; i <= numLabelsX; ++i) {
+        int candleIndex = startIndex + (endIndex - startIndex) * i / numLabelsX;
+        if (candleIndex < 0 || candleIndex >= candles.size()) continue;
+
+        Candle currentCandle = candles[candleIndex];
+        std::time_t time = currentCandle.timestamp;
+        std::tm* tm = std::localtime(&time);
+
+        std::wstringstream ssTime;
+        ssTime << std::put_time(tm, L"%H:%M\n%d/%m"); 
+        std::wstring timeStr = ssTime.str();
+
+        float xPos = margin + (candleIndex * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+        if (xPos >= margin && xPos <= margin + w) {
+            StringFormat timeStringFormat;
+            timeStringFormat.SetAlignment(StringAlignmentCenter);
+            g.DrawString(timeStr.c_str(), -1, &font, PointF(xPos, static_cast<float>(rect.bottom) - margin + 5), &timeStringFormat, &textBrush);
+        }
+    }
+}
+
+
+/**
+ * @brief Procédure de fenêtre principale pour gérer les messages Windows.
+ *
+ * @param hwnd Le handle de la fenêtre.
+ * @param msg Le message Windows.
+ * @param wParam Le paramètre wParam du message.
+ * @param lParam Le paramètre lParam du message.
+ * @return Le résultat du traitement du message.
+ */
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps); // Commence le processus de peinture
+            Graphics g(hdc); // Crée un objet Graphics pour le contexte de périphérique
+
+            RECT clientRect;
+            GetClientRect(hwnd, &clientRect); // Obtient la taille de la zone client de la fenêtre
+
+            // Crée un double tampon (back buffer) pour un dessin sans scintillement
+            Bitmap backBuffer(clientRect.right, clientRect.bottom, &g);
+            Graphics* bufferGraphics = Graphics::FromImage(&backBuffer);
+            bufferGraphics->Clear(Color(255, 30, 30, 30)); // Efface le tampon avec un fond sombre
+
+            // Calculer les indices de début et de fin et la largeur de bougie
+            float margin = 40.0f;
+            float w = static_cast<float>(clientRect.right - clientRect.left) - margin * 2;
+            
+            float currentCandleWidth = 0.0f;
+            int startIndex = 0;
+            int endIndex = 0;
+
+            if (!candles.empty()) {
+                currentCandleWidth = (w / candles.size()) * g_zoomLevel;
+                // S'assurer que currentCandleWidth est au moins 1.0f pour éviter des bougies invisibles
+                if (currentCandleWidth < 1.0f) currentCandleWidth = 1.0f;
+
+                startIndex = static_cast<int>(std::floor(-g_scrollOffset / currentCandleWidth));
+                endIndex = static_cast<int>(std::ceil((w - g_scrollOffset) / currentCandleWidth));
+
+                startIndex = std::clamp(startIndex, 0, static_cast<int>(candles.size()) - 1);
+                endIndex = std::clamp(endIndex, 0, static_cast<int>(candles.size()) - 1);
+            }
+
+            // Dessine un message si aucune donnée n'est disponible OU si la plage visible est vide
+            if (candles.empty() || startIndex > endIndex) { 
+                SolidBrush textBrush(Color(255, 200, 200, 200)); // Couleur du texte (gris clair)
+                FontFamily fontFamily(L"Arial");
+                Font font(&fontFamily, 24, FontStyleRegular, UnitPixel);
+                StringFormat stringFormat;
+                stringFormat.SetAlignment(StringAlignmentCenter);
+                stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+                RectF layoutRect(static_cast<float>(clientRect.left), static_cast<float>(clientRect.top),
+                                 static_cast<float>(clientRect.right - clientRect.left), static_cast<float>(clientRect.bottom - clientRect.top));
+
+                bufferGraphics->DrawString(L"Chargement des données ou aucune donnée disponible...", -1, &font, layoutRect, &stringFormat, &textBrush);
+            } else {
+                // Dessine le graphique en chandeliers, utilisant toute la zone client
+                DrawCandlestickChart(*bufferGraphics, clientRect); // Appel avec 2 arguments
+
+                // Dessin du curseur (crosshair) et de l'infobulle (tooltip) - Global pour toute la fenêtre
+                if (g_hoveredCandleIndex != -1 && g_hoveredCandleIndex >= startIndex && g_hoveredCandleIndex <= endIndex) {
+                    Pen crosshairPen(Color(150, 255, 255, 255), 1); // Gris clair semi-transparent
+                    crosshairPen.SetDashStyle(DashStyleDot); // Ligne pointillée
+
+                    float hoveredX = margin + (g_hoveredCandleIndex * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+                    
+                    // Dessine la ligne verticale du curseur (s'étend sur toute la hauteur de la fenêtre)
+                    bufferGraphics->DrawLine(&crosshairPen, hoveredX, 0.0f, hoveredX, static_cast<float>(clientRect.bottom)); 
+                    // Dessine la ligne horizontale du curseur (à la position de la souris)
+                    bufferGraphics->DrawLine(&crosshairPen, margin, static_cast<float>(g_mouseHoverY), margin + w, static_cast<float>(g_mouseHoverY));
+
+                    // Dessine l'infobulle
+                    Candle hoveredCandle = candles[g_hoveredCandleIndex];
+                    std::time_t time = hoveredCandle.timestamp;
+                    std::tm* tm = std::localtime(&time);
+
+                    std::wstringstream tooltipSs;
+                    tooltipSs << L"Date: " << std::put_time(tm, L"%d/%m/%Y %H:%M") << L"\n"
+                              << L"O: " << std::fixed << std::setprecision(2) << hoveredCandle.open << L"\n"
+                              << L"H: " << std::fixed << std::setprecision(2) << hoveredCandle.high << L"\n"
+                              << L"L: " << std::fixed << std::setprecision(2) << hoveredCandle.low << L"\n"
+                              << L"C: " << std::fixed << std::setprecision(2) << hoveredCandle.close << L"\n"
+                              << L"V: " << hoveredCandle.volume; // Ajout du volume
+                    std::wstring tooltipStr = tooltipSs.str();
+
+                    SolidBrush tooltipBackgroundBrush(Color(200, 50, 50, 50)); // Fond gris foncé semi-transparent
+                    SolidBrush tooltipTextBrush(Color(255, 255, 255, 255)); // Texte blanc
+
+                    // Calcul de la taille de l'infobulle
+                    RectF textBounds;
+                    FontFamily fontFamily(L"Arial"); // Déclarer la famille de polices ici
+                    Font tooltipFont(&fontFamily, 9, FontStyleRegular, UnitPixel); 
+                    bufferGraphics->MeasureString(tooltipStr.c_str(), -1, &tooltipFont, PointF(0, 0), &textBounds);
+                    
+                    float tooltipWidth = textBounds.Width + 10;
+                    float tooltipHeight = textBounds.Height + 10;
+
+                    // Position de l'infobulle (à droite du curseur ou à gauche si pas assez de place)
+                    float tooltipX = hoveredX + 10;
+                    float tooltipY = static_cast<float>(g_mouseHoverY) - tooltipHeight / 2;
+
+                    // S'assure que l'infobulle reste dans les limites de la fenêtre
+                    if (tooltipX + tooltipWidth > clientRect.right - margin) {
+                        tooltipX = hoveredX - tooltipWidth - 10;
+                    }
+                    if (tooltipY < clientRect.top + margin) tooltipY = clientRect.top + margin;
+                    if (tooltipY + tooltipHeight > clientRect.bottom - margin) tooltipY = clientRect.bottom - margin - tooltipHeight;
+
+                    bufferGraphics->FillRectangle(&tooltipBackgroundBrush, tooltipX, tooltipY, tooltipWidth, tooltipHeight);
+                    bufferGraphics->DrawString(tooltipStr.c_str(), -1, &tooltipFont, PointF(tooltipX + 5, tooltipY + 5), &tooltipTextBrush);
+                }
+            }
+
+            g.DrawImage(&backBuffer, 0, 0); // Copie le contenu du tampon sur l'écran
+            delete bufferGraphics; // Libère les ressources du tampon
+            EndPaint(hwnd, &ps);   // Termine le processus de peinture
+            break;
+        }
+        case WM_SIZE:
+            // Invalide la zone cliente pour forcer un redessin lorsque la fenêtre est redimensionnée
+            InvalidateRect(hwnd, nullptr, TRUE);
+            break;
+        case WM_LBUTTONDOWN: {
+            g_isPanning = true;
+            g_lastMousePos.x = LOWORD(lParam);
+            g_lastMousePos.y = HIWORD(lParam);
+            SetCapture(hwnd); // Capture la souris pour le panning même si elle sort de la fenêtre
+            break;
+        }
+        case WM_LBUTTONUP: {
+            g_isPanning = false;
+            ReleaseCapture(); // Libère la capture de la souris
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            // Pour que WM_MOUSELEAVE fonctionne, il faut suivre la souris
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.hwndTrack = hwnd;
+            tme.dwFlags = TME_HOVER | TME_LEAVE; // Added TME_HOVER for future use if needed
+            TrackMouseEvent(&tme);
+
+            g_mouseHoverX = LOWORD(lParam);
+            g_mouseHoverY = HIWORD(lParam);
+
+            if (g_isPanning) {
+                // Calcule le décalage du panning
+                float dx = static_cast<float>(g_mouseHoverX - g_lastMousePos.x);
+                g_scrollOffset += dx;
+                g_lastMousePos = {g_mouseHoverX, g_mouseHoverY};
+                InvalidateRect(hwnd, nullptr, FALSE); // Redessine sans effacer le fond pour fluidité
+            } else {
+                // Détermine l'index de la bougie survolée pour l'infobulle
+                RECT clientRect;
+                GetClientRect(hwnd, &clientRect);
+                float margin = 40.0f;
+                float w = static_cast<float>(clientRect.right - clientRect.left) - margin * 2;
+                
+                // Check if the candles vector is not empty to avoid division by zero
+                if (!candles.empty()) {
+                    float currentCandleWidth = (w / candles.size()) * g_zoomLevel;
+                    // Calcule la position relative de la souris par rapport au début du graphique visible
+                    float relativeX = g_mouseHoverX - margin - g_scrollOffset;
+                    
+                    // Ensure relativeX is within chart bounds to avoid negative or too large indices
+                    if (relativeX >= 0 && relativeX < w * g_zoomLevel) { // w * g_zoomLevel represents the total "virtual" zoomed chart width
+                        int newHoveredIndex = static_cast<int>(relativeX / currentCandleWidth);
+                        // Clamp the index to ensure it is valid
+                        newHoveredIndex = std::clamp(newHoveredIndex, 0, static_cast<int>(candles.size()) - 1);
+
+                        if (newHoveredIndex != g_hoveredCandleIndex) {
+                            g_hoveredCandleIndex = newHoveredIndex;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                    } else { // Souris hors de la zone du graphique
+                        if (g_hoveredCandleIndex != -1) {
+                            g_hoveredCandleIndex = -1;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                    }
+                } else { // Pas de bougies, donc pas de survol
+                    if (g_hoveredCandleIndex != -1) {
+                        g_hoveredCandleIndex = -1;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            }
+            break;
+        }
+        case WM_MOUSELEAVE: { // Message sent when the mouse leaves the window
+            g_hoveredCandleIndex = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case WM_MOUSEWHEEL: {
+            int zDelta = GET_WHEEL_DELTA_WPARAM(wParam); // Get wheel delta
+            float zoomFactor = 1.1f; // Zoom factor
+
+            // Calculate the zoom center point (under the cursor)
+            POINT mousePoint;
+            GetCursorPos(&mousePoint);
+            ScreenToClient(hwnd, &mousePoint);
+
+            RECT clientRect;
+            GetClientRect(hwnd, &clientRect);
+            float margin = 40.0f;
+            float w = static_cast<float>(clientRect.right - clientRect.left) - margin * 2;
+            
+            if (candles.empty()) break; // Do not zoom if no data
+
+            float oldCandleWidth = (w / candles.size()) * g_zoomLevel;
+
+            // Calculate the relative mouse position on the chart (relative to the chart's start)
+            float mouseGraphX = static_cast<float>(mousePoint.x) - margin - g_scrollOffset;
+
+            if (zDelta > 0) { // Zoom in
+                g_zoomLevel *= zoomFactor;
+            } else { // Zoom out
+                g_zoomLevel /= zoomFactor;
+            }
+
+            // Limit zoom level to prevent candles from becoming too small or too large
+            g_zoomLevel = std::clamp(g_zoomLevel, 0.1f, 100.0f); // Adjust these limits if necessary
+
+            float newCandleWidth = (w / candles.size()) * g_zoomLevel;
+
+            // Adjust scrollOffset so that the point under the cursor remains fixed
+            g_scrollOffset -= mouseGraphX * (newCandleWidth / oldCandleWidth - 1);
+
+            InvalidateRect(hwnd, nullptr, FALSE); // Redraw
+            break;
+        }
+        case WM_DESTROY:
+            // Send exit message when window is destroyed
+            PostQuitMessage(0);
+            break;
+        default:
+            // Handle default messages
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+    return 0;
+}
+
+/**
+ * @brief Function to load the API key from an "apikey.txt" file.
+ * This function is now used to load the Alpha Vantage key.
+ *
+ * @return The API key as a string, or an empty string on failure.
+ */
+std::string LoadApiKey() {
+    // Attempt to open the "apikey.txt" file
+    std::ifstream file("apikey.txt");
+    if (!file) {
+        std::cerr << "Erreur : Impossible de charger la clé API depuis 'apikey.txt'. Assurez-vous que le fichier est dans le même répertoire que l'exécutable et contient votre clé Alpha Vantage." << std::endl;
+        return "";
+    }
+    std::string apiKey;
+    std::getline(file, apiKey); // Read the first line of the file
+    return apiKey;
+}
+
+/**
+ * @brief Main entry point of the Windows application.
+ *
+ * @param hInstance Handle to the current instance.
+ * @param hPrevInstance Handle to the previous instance (always NULL for 32-bit applications).
+ * @param lpCmdLine Command line.
+ * @param nCmdShow Window display state.
+ * @return Application exit code.
+ */
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    // Initialize GDI+
+    GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken;
+    GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
+    // Load Alpha Vantage API key from apikey.txt file
+    std::string alphaVantageApiKey = LoadApiKey(); 
+    if (alphaVantageApiKey.empty()) {
+        std::cerr << "Clé API non chargée. Tentative de génération de données de test." << std::endl;
+        GenerateDummyData(200); // Génère 200 bougies de données de test
+    } else {
+        // Retrieve stock data for "IBM" (often used in Alpha Vantage examples)
+        // You can change "IBM" to "AAPL" if you prefer.
+        std::string rawJson = GetStockDataFromAlphaVantage("IBM", alphaVantageApiKey); 
+        
+        if (rawJson.empty()) {
+            std::cerr << "Erreur : Impossible de récupérer les données d'Alpha Vantage. Tentative de génération de données de test." << std::endl;
+            GenerateDummyData(200); // Génère 200 bougies de données de test
+        } else {
+            // Display raw JSON response for debugging (useful to see API error messages)
+            std::cerr << "Réponse JSON d'Alpha Vantage : " << rawJson << std::endl; 
+            
+            // Parse retrieved JSON data
+            ParseCandleData(rawJson); 
+            
+            // Re-check candles size after parsing
+            if (candles.empty()) {
+                std::cerr << "Aucune bougie parsée depuis l'API. Tentative de génération de données de test." << std::endl;
+                GenerateDummyData(200); // Génère 200 bougies de données de test
+            }
+        }
+    }
+
+    std::cerr << "Nombre final de bougies chargées/générées : " << candles.size() << std::endl;
+
+
+    // Register window class
+    const TCHAR CLASS_NAME[] = TEXT("CandlestickWindow");
+    WNDCLASS wc = {};
+    wc.lpfnWndProc = WndProc;              // Pointer to the window procedure
+    wc.hInstance = hInstance;              // Handle to the application instance
+    wc.lpszClassName = CLASS_NAME;         // Window class name
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); // Window background (black)
+    RegisterClass(&wc);
+
+    // Create the window
+    HWND hwnd = CreateWindowEx(
+        0,                                  // Extended window style
+        CLASS_NAME,                         // Window class name
+        TEXT("Graphique Boursier (Alpha Vantage + GDI+)"), // Window title
+        WS_OVERLAPPEDWINDOW,                // Window style (standard window with title bar, borders, etc.)
+        CW_USEDEFAULT, CW_USEDEFAULT,       // Initial position (default)
+        1000, 600,                          // Initial size (width, height for single chart)
+        nullptr, nullptr,                   // Parent window, menu
+        hInstance,                          // Handle to the application instance
+        nullptr                             // Window creation data
+    );
+
+    if (!hwnd) {
+        std::cerr << "Erreur : CreateWindowEx a échoué." << std::endl;
+        GdiplusShutdown(gdiplusToken);
+        return 0;
+    }
+
+    // Display the window
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd); // Force the first draw
+
+    // To make WM_MOUSELEAVE work, mouse tracking is needed
+    TRACKMOUSEEVENT tme;
+    tme.cbSize = sizeof(tme);
+    tme.hwndTrack = hwnd;
+    tme.dwFlags = TME_LEAVE;
+    TrackMouseEvent(&tme);
+
+    // Main message loop
+    MSG msg = {};
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg); // Translate virtual key messages into character messages
+        DispatchMessage(&msg);  // Dispatch the message to the window procedure
+    }
+
+    // Shut down GDI+
+    GdiplusShutdown(gdiplusToken);
+    return 0;
+}

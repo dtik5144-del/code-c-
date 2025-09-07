@@ -1,0 +1,709 @@
+#include <windows.h>
+
+#include <gdiplus.h>
+
+#include <iostream>
+
+#include <vector>
+
+#include <string>
+
+#include <sstream>
+
+#include <iomanip>
+
+#include <cstdlib>
+
+#include <ctime>
+
+#include <fstream>
+
+#include <algorithm>
+
+#include <curl/curl.h>
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+
+#include <cmath>
+
+
+
+using namespace std;
+
+using namespace Gdiplus;
+
+using json = nlohmann::json;
+
+
+
+// Déclaration globale pour l'instance de l'application
+
+HINSTANCE hInstanceGlobal;
+
+
+
+// Structure pour stocker les données de la bougie
+
+struct CandleData {
+
+    long long openTime;
+
+    float openPrice;
+
+    float highPrice;
+
+    float lowPrice;
+
+    float closePrice;
+
+    float totalVolume;
+
+};
+
+
+
+// Structure pour les données de chaque niveau de prix d'un footprint
+
+struct FootprintLevel {
+
+    float price;
+
+    long buyVolume;
+
+    long sellVolume;
+
+};
+
+
+
+// Stocke les données de plusieurs bougies au format "footprint"
+
+std::vector<std::vector<FootprintLevel>> footprintData;
+
+std::vector<CandleData> klines; // Données brutes des bougies pour l'affichage
+
+
+
+// Callback pour cURL
+
+size_t WriteCallback(void* contents, size_t size, size_t nmemb, string* userp) {
+
+    userp->append((char*)contents, size * nmemb);
+
+    return size * nmemb;
+
+}
+
+
+
+// Fonction pour récupérer les données de Binance et simuler un footprint
+
+void FetchBinanceData() {
+
+    CURL* curl;
+
+    CURLcode res;
+
+    string readBuffer;
+
+
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    curl = curl_easy_init();
+
+    if (curl) {
+
+        curl_easy_setopt(curl, CURLOPT_URL, "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=12");
+
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+
+        res = curl_easy_perform(curl);
+
+        
+
+        if (res != CURLE_OK) {
+
+            cerr << "Erreur cURL: " << curl_easy_strerror(res) << endl;
+
+            curl_easy_cleanup(curl);
+
+            curl_global_cleanup();
+
+            return;
+
+        }
+
+        curl_easy_cleanup(curl);
+
+        curl_global_cleanup();
+
+
+
+        try {
+
+            auto json_data = json::parse(readBuffer);
+
+            footprintData.clear();
+
+            klines.clear();
+
+            srand(static_cast<unsigned int>(time(0)));
+
+
+
+            for (const auto& kline_data : json_data) {
+
+                if (kline_data.size() >= 6) {
+
+                    CandleData kline;
+
+                    
+
+                    kline.openTime = kline_data[0].get<long long>();
+
+                    kline.openPrice = stof(kline_data[1].get<string>());
+
+                    kline.highPrice = stof(kline_data[2].get<string>());
+
+                    kline.lowPrice = stof(kline_data[3].get<string>());
+
+                    kline.closePrice = stof(kline_data[4].get<string>());
+
+                    kline.totalVolume = stof(kline_data[5].get<string>());
+
+                    
+
+                    klines.push_back(kline);
+
+                    
+
+                    std::vector<FootprintLevel> singleFootprint;
+
+                    float price_range = kline.highPrice - kline.lowPrice;
+
+                    float price_step = price_range / (15.0f); 
+
+                    
+
+                    long remaining_volume = static_cast<long>(kline.totalVolume);
+
+                    
+
+                    int num_levels = 15;
+
+                    for (int p = 0; p < num_levels; ++p) {
+
+                        FootprintLevel level;
+
+                        level.price = kline.lowPrice + p * price_step;
+
+                        
+
+                        long volume_slice;
+
+                        if (p == num_levels - 1) {
+
+                            volume_slice = remaining_volume;
+
+                        } else {
+
+                            volume_slice = remaining_volume > 0 ? rand() % (remaining_volume / (num_levels - p) + 1) : 0;
+
+                        }
+
+                        
+
+                        long buy_volume_slice = rand() % (volume_slice + 1);
+
+                        long sell_volume_slice = volume_slice - buy_volume_slice;
+
+                        
+
+                        level.buyVolume = buy_volume_slice;
+
+                        level.sellVolume = sell_volume_slice;
+
+
+
+                        singleFootprint.push_back(level);
+
+                        remaining_volume -= volume_slice;
+
+                    }
+
+                    footprintData.push_back(singleFootprint);
+
+                }
+
+            }
+
+        } catch (const json::parse_error& e) {
+
+            cerr << "Erreur de parsing JSON: " << e.what() << endl;
+
+        }
+
+    }
+
+}
+
+
+
+// Fonction pour dessiner le graphique "footprint"
+
+void DrawFootprint(Graphics& g, const RECT& rect) {
+
+    g.Clear(Color(0, 0, 0));
+
+
+
+    if (footprintData.empty() || klines.empty()) {
+
+        SolidBrush whiteBrush(Color(255, 255, 255));
+
+        FontFamily fontFamily(L"Arial");
+
+        Font font(&fontFamily, 24, FontStyleRegular, UnitPixel);
+
+        std::wstring message = L"Pas de données disponibles. Appuyez sur le bouton pour afficher le graphique.";
+
+        g.DrawString(message.c_str(), -1, &font, PointF(10, 10), &whiteBrush);
+
+        return;
+
+    }
+
+
+
+    float margin = 20.0f;
+
+    float graphWidth = (rect.right - rect.left) - margin * 2;
+
+    float graphHeight = (rect.bottom - rect.top) - margin * 2;
+
+
+
+    float numCandles = static_cast<float>(footprintData.size());
+
+    
+
+    float totalSpacingWidth = numCandles > 1 ? (numCandles - 1) * 5.0f : 0.0f;
+
+    float candleWidth = (graphWidth - totalSpacingWidth) / numCandles;
+
+    
+
+    if (candleWidth < 20.0f) {
+
+        candleWidth = 20.0f;
+
+    }
+
+    float candleSpacing = 5.0f;
+
+
+
+    float minPrice = klines[0].lowPrice;
+
+    float maxPrice = klines[0].highPrice;
+
+    for (const auto& kline : klines) {
+
+        if (kline.lowPrice < minPrice) minPrice = kline.lowPrice;
+
+        if (kline.highPrice > maxPrice) maxPrice = kline.highPrice;
+
+    }
+
+    float priceRange = maxPrice - minPrice;
+
+
+
+    SolidBrush whiteBrush(Color(255, 255, 255));
+
+    SolidBrush darkGreenBrush(Color(0, 128, 0));
+
+    SolidBrush darkRedBrush(Color(139, 0, 0));
+
+    Pen whitePen(Color(255, 255, 255), 1.0f);
+
+    Pen gridPen(Color(50, 50, 50), 1.0f);
+
+    
+
+    // Augmentation de la taille de la police pour les volumes
+
+    FontFamily fontFamily(L"Arial");
+
+    Font fontVolume(&fontFamily, 12, FontStyleBold, UnitPixel); 
+
+    Font fontAxis(&fontFamily, 8, FontStyleBold, UnitPixel);
+
+
+
+    long maxVolume = 0;
+
+    for (const auto& levels : footprintData) {
+
+        for (const auto& level : levels) {
+
+            maxVolume = std::max({maxVolume, level.buyVolume, level.sellVolume});
+
+        }
+
+    }
+
+
+
+    // Dessiner les bougies et les cellules de volume
+
+    for (size_t i = 0; i < footprintData.size(); ++i) {
+
+        const auto& levels = footprintData[i];
+
+        if (levels.empty()) continue;
+
+        const auto& kline = klines[i];
+
+
+
+        float xStart = margin + i * (candleWidth + candleSpacing);
+
+        
+
+        float candleYStart = margin + graphHeight * (1 - (kline.highPrice - minPrice) / priceRange);
+
+        float candleYEnd = margin + graphHeight * (1 - (kline.lowPrice - minPrice) / priceRange);
+
+        float candleHeight = abs(candleYEnd - candleYStart);
+
+        if (candleHeight < 1.0f) candleHeight = 1.0f;
+
+
+
+        float numLevels = static_cast<float>(levels.size());
+
+        float levelHeight = candleHeight / numLevels;
+
+        
+
+        float volumeBarScale = (candleWidth / 2.0f) / maxVolume;
+
+
+
+        // Dessiner le cadre de la bougie
+
+        g.DrawRectangle(&whitePen, xStart, candleYStart, candleWidth, candleHeight);
+
+
+
+        for (size_t j = 0; j < levels.size(); ++j) {
+
+            const auto& level = levels[j];
+
+            float yPosition = candleYStart + j * levelHeight;
+
+
+
+            // Dessiner les lignes de séparation des niveaux de prix
+
+            g.DrawLine(&gridPen, xStart, yPosition, xStart + candleWidth, yPosition);
+
+
+
+            // Calculer la taille du texte pour le centrage
+
+            wostringstream buyVolumeText, sellVolumeText;
+
+            buyVolumeText << level.buyVolume;
+
+            sellVolumeText << level.sellVolume;
+
+
+
+            RectF rectBuy, rectSell;
+
+            g.MeasureString(buyVolumeText.str().c_str(), -1, &fontVolume, PointF(0,0), &rectBuy);
+
+            g.MeasureString(sellVolumeText.str().c_str(), -1, &fontVolume, PointF(0,0), &rectSell);
+
+
+
+            // Définir la zone de dessin pour les volumes
+
+            RectF sellRect(xStart, yPosition, candleWidth / 2.0f, levelHeight);
+
+            RectF buyRect(xStart + candleWidth / 2.0f, yPosition, candleWidth / 2.0f, levelHeight);
+
+
+
+            // Dessiner les barres de volume
+
+            // Utiliser la zone de la cellule pour le remplissage
+
+            float sellZoneWidth = level.sellVolume * volumeBarScale;
+
+            float buyZoneWidth = level.buyVolume * volumeBarScale;
+
+            
+
+            g.FillRectangle(&darkRedBrush, sellRect.X + sellRect.Width - sellZoneWidth, yPosition, sellZoneWidth, levelHeight);
+
+            g.FillRectangle(&darkGreenBrush, buyRect.X, yPosition, buyZoneWidth, levelHeight);
+
+
+
+            // Centrer les textes de volume dans leurs cellules respectives
+
+            float textY = yPosition + (levelHeight - rectBuy.Height) / 2.0f;
+
+            g.DrawString(sellVolumeText.str().c_str(), -1, &fontVolume, PointF(sellRect.X + (sellRect.Width - rectSell.Width)/2.0f, textY), &whiteBrush);
+
+            g.DrawString(buyVolumeText.str().c_str(), -1, &fontVolume, PointF(buyRect.X + (buyRect.Width - rectBuy.Width)/2.0f, textY), &whiteBrush);
+
+        }
+
+        // Dessiner la ligne de séparation verticale entre les bougies
+
+        g.DrawLine(&gridPen, xStart + candleWidth, margin, xStart + candleWidth, margin + graphHeight);
+
+    }
+
+    
+
+    // Dessiner l'axe des prix à droite
+
+    Pen axisPen(Color(100, 100, 100), 1.0f);
+
+    g.DrawLine(&axisPen, margin + graphWidth, margin, margin + graphWidth, margin + graphHeight);
+
+    
+
+    int numTicks = 10;
+
+    for (int i = 0; i <= numTicks; ++i) {
+
+        float price = minPrice + (priceRange / numTicks) * i;
+
+        float y = margin + graphHeight * (1 - (price - minPrice) / priceRange);
+
+
+
+        wostringstream priceText;
+
+        priceText << fixed << setprecision(2) << price;
+
+        g.DrawString(priceText.str().c_str(), -1, &fontAxis, PointF(margin + graphWidth + 5, y - fontAxis.GetHeight(g.GetDpiY())/2.0f), &whiteBrush);
+
+    }
+
+
+
+    // Dessiner l'axe du temps en bas
+
+    g.DrawLine(&axisPen, margin, margin + graphHeight, margin + graphWidth, margin + graphHeight);
+
+    
+
+    // Afficher l'heure et la date
+
+    if (!klines.empty()) {
+
+        const auto& firstKline = klines.front();
+
+        const auto& lastKline = klines.back();
+
+
+
+        time_t firstTime_t = firstKline.openTime / 1000;
+
+        time_t lastTime_t = lastKline.openTime / 1000;
+
+        tm* firstTime = localtime(&firstTime_t);
+
+        tm* lastTime = localtime(&lastTime_t);
+
+
+
+        wostringstream dateText, firstTimeText, lastTimeText;
+
+        dateText << put_time(firstTime, L"%Y-%m-%d");
+
+        firstTimeText << put_time(firstTime, L"%H:%M");
+
+        lastTimeText << put_time(lastTime, L"%H:%M");
+
+
+
+        g.DrawString(dateText.str().c_str(), -1, &fontAxis, PointF(margin, margin + graphHeight + 5), &whiteBrush);
+
+        
+
+        g.DrawString(firstTimeText.str().c_str(), -1, &fontAxis, PointF(margin, margin + graphHeight + 20), &whiteBrush);
+
+        
+
+        g.DrawString(lastTimeText.str().c_str(), -1, &fontAxis, PointF(margin + graphWidth - 40, margin + graphHeight + 20), &whiteBrush);
+
+    }
+
+}
+
+
+
+// ... Le reste du code (WindowProc et main) reste inchangé ...
+
+
+
+LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+
+    switch (msg) {
+
+        case WM_CREATE: {
+
+            CreateWindowW(L"BUTTON", L"Afficher Footprint",
+
+                WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON,
+
+                10, 10, 150, 30, hwnd, (HMENU)1, hInstanceGlobal, NULL);
+
+            break;
+
+        }
+
+        case WM_COMMAND: {
+
+            if (LOWORD(wParam) == 1) {
+
+                FetchBinanceData();
+
+                InvalidateRect(hwnd, NULL, TRUE);
+
+            }
+
+            break;
+
+        }
+
+        case WM_PAINT: {
+
+            PAINTSTRUCT ps;
+
+            HDC hdc = BeginPaint(hwnd, &ps);
+
+            Graphics g(hdc);
+
+            RECT clientRect;
+
+            GetClientRect(hwnd, &clientRect);
+
+            DrawFootprint(g, clientRect);
+
+            EndPaint(hwnd, &ps);
+
+            break;
+
+        }
+
+        case WM_SIZE: {
+
+            InvalidateRect(hwnd, NULL, TRUE);
+
+            break;
+
+        }
+
+        case WM_DESTROY:
+
+            PostQuitMessage(0);
+
+            break;
+
+        default:
+
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+
+    }
+
+    return 0;
+
+}
+
+
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PSTR pCmdLine, int nCmdShow) {
+
+    hInstanceGlobal = hInstance;
+
+    GdiplusStartupInput gdiplusStartupInput;
+
+    ULONG_PTR gdiplusToken;
+
+    GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
+
+
+    const TCHAR CLASS_NAME[] = TEXT("FootprintGraph");
+
+    WNDCLASS wc = {};
+
+    wc.lpfnWndProc = WindowProc;
+
+    wc.hInstance = hInstance;
+
+    wc.lpszClassName = CLASS_NAME;
+
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+
+    RegisterClass(&wc);
+
+
+
+    HWND hwnd = CreateWindowEx(0, CLASS_NAME, TEXT("Footprint Graph"),
+
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, nullptr, nullptr, hInstance, nullptr);
+
+
+
+    if (!hwnd) {
+
+        cerr << "Erreur de création de la fenêtre" << endl;
+
+        return 1;
+
+    }
+
+
+
+    ShowWindow(hwnd, nCmdShow);
+
+    UpdateWindow(hwnd);
+
+
+
+    MSG msg;
+
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+
+        TranslateMessage(&msg);
+
+        DispatchMessage(&msg);
+
+    }
+
+
+
+    GdiplusShutdown(gdiplusToken);
+
+    return 0;
+
+}
+
+
+
+ 

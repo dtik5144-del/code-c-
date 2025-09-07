@@ -1,0 +1,285 @@
+#include <vector>
+#include <numeric>
+#include <algorithm>
+
+// Définitions des types et structures
+enum TrendDirection {
+    TREND_UP,
+    TREND_DOWN,
+    TREND_NEUTRAL
+};
+
+enum BlockValidity {
+    VALID,
+    INVALIDATED,
+    POTENTIAL
+};
+
+struct CandleData {
+    double open;
+    double high;
+    double low;
+    double close;
+    double volume;
+    double buyerVolume;
+    double sellerVolume;
+    time_t timestamp;
+};
+
+struct OrderBlockInfo {
+    time_t startTime;
+    time_t endTime;
+    double high;
+    double low;
+    double volume;
+    double highVolume;
+    double lowVolume;
+    bool isBullish;
+    BlockValidity isValid;
+    std::string timeframe;
+    TrendDirection blockTrend;
+    int startCandleIndex;
+    int endCandleIndex;
+    Color displayColor;
+};
+
+// Variables globales
+std::vector<OrderBlockInfo> g_orderBlocks;
+std::vector<double> g_atrValues;
+int g_atrPeriodForOB = 14;
+int g_currentInterval = 0;
+bool g_showHistoricZones = true;
+bool g_showVolumetricInfo = true;
+bool g_showOnlyTrendOBs = true;
+Color g_bullishOBColor = COLOR_BLUE;
+Color g_bearishOBColor = COLOR_RED;
+Color g_textColor = COLOR_WHITE;
+
+// Fonction pour calculer l'ATR
+void CalculateATR(const std::vector<CandleData>& candles, int period) {
+    g_atrValues.clear();
+    if (candles.size() < period) return;
+
+    std::vector<double> trueRanges;
+    for (size_t i = 1; i < candles.size(); ++i) {
+        double highLow = candles[i].high - candles[i].low;
+        double highClose = std::abs(candles[i].high - candles[i-1].close);
+        double lowClose = std::abs(candles[i].low - candles[i-1].close);
+        double trueRange = std::max({highLow, highClose, lowClose});
+        trueRanges.push_back(trueRange);
+    }
+
+    // Premier ATR = moyenne des premiers TR
+    double atr = std::accumulate(trueRanges.begin(), trueRanges.begin() + period, 0.0) / period;
+    g_atrValues.push_back(atr);
+
+    // ATR suivants
+    for (size_t i = period; i < trueRanges.size(); ++i) {
+        atr = (atr * (period - 1) + trueRanges[i]) / period;
+        g_atrValues.push_back(atr);
+    }
+}
+
+// Détection des plus hauts (UT) et plus bas (DT)
+void DetectPeaksAndValleys(const std::vector<CandleData>& candles, 
+                          std::vector<size_t>& peaks, 
+                          std::vector<size_t>& valleys,
+                          int sensitivity = 3) {
+    peaks.clear();
+    valleys.clear();
+
+    for (size_t i = sensitivity; i < candles.size() - sensitivity; ++i) {
+        bool isPeak = true;
+        bool isValley = true;
+
+        // Vérifier pour les pics
+        for (int j = 1; j <= sensitivity; ++j) {
+            if (candles[i].high < candles[i+j].high || candles[i].high < candles[i-j].high) {
+                isPeak = false;
+                break;
+            }
+        }
+
+        // Vérifier pour les vallées
+        for (int j = 1; j <= sensitivity; ++j) {
+            if (candles[i].low > candles[i+j].low || candles[i].low > candles[i-j].low) {
+                isValley = false;
+                break;
+            }
+        }
+
+        if (isPeak) peaks.push_back(i);
+        if (isValley) valleys.push_back(i);
+    }
+}
+
+// Détection de la tendance basée sur les UT/DT
+TrendDirection DetectTrendWithUTDT(const std::vector<CandleData>& candles, size_t currentIndex) {
+    if (candles.size() < 20 || currentIndex >= candles.size()) return TREND_NEUTRAL;
+
+    // Détecter les pics et vallées
+    std::vector<size_t> peaks, valleys;
+    DetectPeaksAndValleys(candles, peaks, valleys);
+
+    // Analyser les 5 derniers UT/DT
+    int lookback = 5;
+    int upCount = 0;
+    int downCount = 0;
+    double lastConfirmedHigh = 0;
+    double lastConfirmedLow = 0;
+
+    for (int i = peaks.size() - 1; i >= std::max(0, (int)peaks.size() - lookback); --i) {
+        if (peaks[i] < currentIndex) {
+            lastConfirmedHigh = candles[peaks[i]].high;
+            break;
+        }
+    }
+
+    for (int i = valleys.size() - 1; i >= std::max(0, (int)valleys.size() - lookback); --i) {
+        if (valleys[i] < currentIndex) {
+            lastConfirmedLow = candles[valleys[i]].low;
+            break;
+        }
+    }
+
+    // Vérifier la séquence des UT/DT
+    bool higherHighs = false;
+    bool lowerLows = false;
+    int utCount = 0;
+    int dtCount = 0;
+
+    for (size_t i = 1; i < peaks.size() && i < 5; ++i) {
+        if (peaks[i] < currentIndex && peaks[i-1] < currentIndex) {
+            if (candles[peaks[i]].high > candles[peaks[i-1]].high) utCount++;
+        }
+    }
+
+    for (size_t i = 1; i < valleys.size() && i < 5; ++i) {
+        if (valleys[i] < currentIndex && valleys[i-1] < currentIndex) {
+            if (candles[valleys[i]].low < candles[valleys[i-1]].low) dtCount++;
+        }
+    }
+
+    // Détermination de la tendance
+    if (utCount >= 2 && dtCount <= 1) {
+        return TREND_UP;
+    } else if (dtCount >= 2 && utCount <= 1) {
+        return TREND_DOWN;
+    }
+
+    return TREND_NEUTRAL;
+}
+
+// Fonction principale de détection des Order Blocks
+void DetectOrderBlocks(const std::vector<CandleData>& candles) {
+    g_orderBlocks.clear();
+    CalculateATR(candles, g_atrPeriodForOB);
+    if (candles.empty() || g_atrValues.empty() || candles.size() < 3) return;
+
+    // Calcul de l'ATR moyen pour le filtrage
+    double averageATR = std::accumulate(g_atrValues.begin(), g_atrValues.end(), 0.0) / g_atrValues.size();
+    double minObSize = averageATR * 0.5;
+    double maxObSize = averageATR * 3.0;
+
+    // Calcul du volume moyen
+    double totalVolume = 0.0;
+    for (const auto& candle : candles) {
+        totalVolume += candle.volume;
+    }
+    double averageVolume = totalVolume / candles.size();
+
+    // Itérer sur les bougies
+    for (size_t i = 0; i < candles.size() - 2; ++i) {
+        const auto& obCandle = candles[i];
+        const auto& nextCandle = candles[i+1];
+        const auto& nextNextCandle = candles[i+2];
+
+        double obCandleSize = obCandle.high - obCandle.low;
+
+        // Filtre de taille
+        if (obCandleSize < minObSize || obCandleSize > maxObSize) continue;
+
+        // Détection de la tendance avec UT/DT
+        TrendDirection currentTrend = DetectTrendWithUTDT(candles, i);
+
+        // --- Détection de l'Order Block Haussier ---
+        if (obCandle.close < obCandle.open && 
+            obCandle.buyerVolume > obCandle.sellerVolume * 1.5 &&
+            obCandle.volume > averageVolume * 0.8) {
+            
+            if (nextCandle.high > obCandle.high && nextCandle.close > nextCandle.open) {
+                OrderBlockInfo ob;
+                ob.startTime = obCandle.timestamp;
+                ob.endTime = nextCandle.timestamp;
+                ob.isBullish = true;
+                ob.isValid = VALID;
+                ob.timeframe = std::to_string(g_currentInterval) + "m";
+                ob.low = obCandle.low;
+                ob.high = obCandle.high;
+                ob.volume = obCandle.volume;
+                ob.highVolume = obCandle.buyerVolume;
+                ob.lowVolume = obCandle.sellerVolume;
+                ob.startCandleIndex = i;
+                ob.endCandleIndex = i + 1;
+                ob.blockTrend = currentTrend;
+                ob.displayColor = (currentTrend == TREND_UP) ? g_bullishOBColor : Color(100, 100, 255); // Bleu clair si pas en tendance
+
+                if (!g_showOnlyTrendOBs || currentTrend == TREND_UP) {
+                    g_orderBlocks.push_back(ob);
+                }
+            }
+        }
+
+        // --- Détection de l'Order Block Baissier ---
+        if (obCandle.close > obCandle.open && 
+            obCandle.sellerVolume > obCandle.buyerVolume * 1.5 &&
+            obCandle.volume > averageVolume * 0.8) {
+            
+            if (nextCandle.low < obCandle.low && nextCandle.close < nextCandle.open) {
+                OrderBlockInfo ob;
+                ob.startTime = obCandle.timestamp;
+                ob.endTime = nextCandle.timestamp;
+                ob.isBullish = false;
+                ob.isValid = VALID;
+                ob.timeframe = std::to_string(g_currentInterval) + "m";
+                ob.high = obCandle.high;
+                ob.low = obCandle.low;
+                ob.volume = obCandle.volume;
+                ob.highVolume = obCandle.buyerVolume;
+                ob.lowVolume = obCandle.sellerVolume;
+                ob.startCandleIndex = i;
+                ob.endCandleIndex = i + 1;
+                ob.blockTrend = currentTrend;
+                ob.displayColor = (currentTrend == TREND_DOWN) ? g_bearishOBColor : Color(255, 100, 100); // Rouge clair si pas en tendance
+
+                if (!g_showOnlyTrendOBs || currentTrend == TREND_DOWN) {
+                    g_orderBlocks.push_back(ob);
+                }
+            }
+        }
+    }
+
+    // Fonctions existantes (à conserver)
+    DetectInvalidatedBlocks(g_orderBlocks, candles);
+    CombineOrderBlocks();
+    SortOrderBlocks();
+}
+
+// Fonctions supplémentaires à conserver
+void DetectInvalidatedBlocks(std::vector<OrderBlockInfo>& blocks, const std::vector<CandleData>& candles) {
+    // Logique d'invalidation existante
+    // ...
+}
+
+void CombineOrderBlocks() {
+    // Logique de combinaison des blocs proches
+    // ...
+}
+
+void SortOrderBlocks() {
+    // Tri des blocs par timestamp
+    std::sort(g_orderBlocks.begin(), g_orderBlocks.end(), 
+        [](const OrderBlockInfo& a, const OrderBlockInfo& b) {
+            return a.startTime < b.startTime;
+        });
+}

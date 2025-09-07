@@ -1,0 +1,2206 @@
+#include <windows.h>
+#include <gdiplus.h>
+#include <wininet.h>
+#include <vector>
+#include <string>
+#include <sstream>
+#include <iostream>
+#include <algorithm>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <cmath>
+#include <random>
+#include <numeric>
+#include <map>
+#include <chrono>
+
+#include "json.hpp" // IMPORTANT: You must include the nlohmann/json.hpp library
+#include "SQLiteCpp/SQLiteCpp.h" // Include SQLiteCpp library
+
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "wininet.lib")
+// #pragma comment(lib, "sqlite3.lib") // Uncomment for MSVC, or link with -lsqlite3 for MinGW
+
+using json = nlohmann::json;
+using namespace Gdiplus;
+using namespace std;
+using namespace std::chrono;
+
+// --- Data Structures ---
+struct CandleData {
+    long timestamp;
+    double open;
+    double high;
+    double low;
+    double close;
+    double volume;
+    long buyerVolume;
+    long sellerVolume;
+};
+struct OrderBlockInfo {
+    long startTime;    // timestamp début zone
+    long endTime;
+    // timestamp fin zone (si invalidé)
+    double high;
+    double low;
+    bool isBullish;
+    bool isValid;
+    double volume;
+    double highVolume; // Volume acheteur pour l'OB (ou volume de la partie haute)
+    double lowVolume;
+    // Volume vendeur pour l'OB (ou volume de la partie basse)
+    string timeframe;
+    vector<string> combinedTimeframes;
+    long startCandleIndex;
+    // Index de la bougie de début du bloc
+    long endCandleIndex;
+    // Index de la bougie de fin du bloc (ou de l'invalidation)
+};
+
+struct ChartPoint {
+    float candleIndexFloat;
+    float priceFloat;
+};
+
+struct BrushStroke {
+    std::vector<ChartPoint> chartPoints;
+    Color color;
+    float thickness;
+    size_t id;
+    std::string timeframe;
+};
+struct HorizontalLine {
+    float price;
+    Color color;
+    size_t id;
+    std::string timeframe;
+};
+struct RectangleDrawing {
+    ChartPoint p1_chart, p2_chart;
+    Color color;
+    size_t id;
+    std::string timeframe;
+};
+struct TextLabel {
+    ChartPoint chartPosition;
+    std::wstring text;
+    Color color;
+    size_t id;
+    std::string timeframe;
+};
+// --- Enumerations ---
+enum DrawingTool {
+    TOOL_NONE,
+    TOOL_BRUSH,
+    TOOL_HORIZONTAL_LINE,
+    TOOL_RECTANGLE,
+    TOOL_BUY,
+    TOOL_SELL,
+    TOOL_DELETE,
+    TOOL_COUNT
+};
+enum IndicatorType {
+    INDICATOR_EMA50,
+    INDICATOR_EMA100,
+    INDICATOR_EMA200,
+    INDICATOR_VWAP,
+    INDICATOR_ORDERBLOCK,
+    INDICATOR_COUNT
+};
+enum BackgroundColorOption {
+    BG_GREY,
+    BG_BLUE,
+    BG_BLACK,
+    BG_COUNT
+};
+// --- Global Variables ---
+std::vector<CandleData> candles;
+float g_scrollOffset = 0.0f;
+float g_zoomLevel = 1.0f;
+bool g_isPanning = false;
+POINT g_lastMousePos;
+int g_mouseHoverX = -1;
+int g_mouseHoverY = -1;
+int g_hoveredCandleIndex = -1;
+std::vector<std::string> g_timeframeStrings = {"1m", "5m", "15m", "1h", "4h", "1d", "1w"};
+std::string g_currentInterval = "5m";
+std::vector<RECT> g_timeframeButtonRects;
+int g_hoveredTimeframeButton = -1;
+DrawingTool g_currentTool = TOOL_NONE;
+std::vector<RECT> g_toolButtonRects;
+int g_hoveredToolButton = -1;
+std::vector<BrushStroke> g_brushStrokes;
+std::vector<HorizontalLine> g_horizontalLines;
+std::vector<RectangleDrawing> g_rectangles;
+std::vector<TextLabel> g_textLabels;
+BrushStroke g_currentBrushStroke;
+RectangleDrawing g_currentRectangleDrawing;
+bool g_isDrawingRectangle = false;
+int g_selectedTextLabelIndex = -1;
+bool g_isMovingText = false;
+PointF g_textDragOffset;
+std::vector<bool> g_indicatorsEnabled(INDICATOR_COUNT, false);
+std::vector<RECT> g_indicatorButtonRects;
+int g_hoveredIndicatorButton = -1;
+std::vector<double> g_ema50;
+std::vector<double> g_ema100;
+std::vector<double> g_ema200;
+std::vector<double> g_vwap;
+std::vector<OrderBlockInfo> g_orderBlocks;
+// Global list of detected order blocks
+std::vector<double> g_atrValues; // Global ATR values
+std::vector<RECT> g_backgroundButtonsRects;
+int g_hoveredBackgroundButton = -1;
+BackgroundColorOption g_currentBackground = BG_BLACK;
+size_t g_nextDrawingId = 0;
+double g_globalMinPrice = 0.0f;
+double g_globalMaxPrice = 0.0f;
+double g_globalPriceRange = 1.0f;
+HWND g_hInputEdit = NULL;
+std::wstring g_inputDialogResult;
+double g_atrMultiplier = 3.5;
+// Multiplicateur pour l'ATR (filtre la taille des OB)
+int g_swingLength = 10;
+// Longueur pour la détection des swings (nombre de bougies de chaque côté)
+double g_obAtrMultiplier = 1.0; // Multiplicateur pour la taille fixe des OrderBlocks
+int g_atrPeriodForOB = 100; // Période ATR pour uniformiser la taille des OB
+
+// SQLite database instance
+SQLite::Database* g_db = nullptr;
+// --- Function Declarations ---
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+std::string GetStockDataFromBinance(const std::string& symbol, const std::string& apiKey, const std::string& interval);
+void ParseCandleData(const std::string& jsonData);
+void GenerateDummyData(int numCandles, const std::string& interval);
+std::string LoadApiKey();
+void FetchAndParseData(const std::string& symbol, const std::string& apiKey, const std::string& interval);
+void DrawCandlestickChart(Graphics& g, const RECT& rect);
+void DrawTimeframeSelector(Graphics& g, const RECT& rect);
+void DrawDrawingToolsSelector(Graphics& g, const RECT& rect);
+void DrawIndicatorsSelector(Graphics& g, const RECT& rect);
+void DrawBackgroundSelector(Graphics& g, const RECT& rect);
+void DrawUserDrawings(Graphics& g, const RECT& chartRect);
+void DrawOrderBlocks(Graphics& g, const RECT& chartRect);
+void CalculateAllIndicators();
+std::vector<double> calculateEMA(int period);
+std::vector<double> calculateVWAP();
+double CalculateTrueRange(const CandleData& current, const CandleData& previous);
+void CalculateATR(const std::vector<CandleData>& candles, int period);
+// Now populates g_atrValues
+void DetectOrderBlocks(const std::vector<CandleData>& candles); // Uses g_atrValues
+void DetectInvalidatedBlocks(std::vector<OrderBlockInfo>& blocks, const std::vector<CandleData>& candles);
+bool DoBlocksOverlap(const OrderBlockInfo& a, const OrderBlockInfo& b);
+void CombineOrderBlocks();
+void SortOrderBlocks();
+Color getColor(bool isBullish, bool isInvalidated);
+PointF ChartPointToScreen(ChartPoint chartPoint, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange, float scrollOffset);
+ChartPoint ScreenToChartPoint(PointF screenPoint, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange, float scrollOffset);
+bool IsPointInRect(int x, int y, const RECT& rect);
+bool IsPointOnTextLabel(PointF mousePos, const TextLabel& label, Graphics& g, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange);
+bool IsPointOnHorizontalLine(PointF mousePos, const HorizontalLine& line, float tolerance, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange);
+bool IsPointInRectangleDrawing(PointF mousePos, const RectangleDrawing& rectDraw, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange);
+bool IsPointNearBrushStroke(PointF mousePos, const BrushStroke& stroke, float tolerance, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange);
+// --- SQLite Database Functions ---
+void InitDatabase();
+void CreateTables();
+void SaveCandlesToDb(const std::string& symbol, const std::string& interval, const std::vector<CandleData>& candlesToSave);
+std::vector<CandleData> LoadCandlesFromDb(const std::string& symbol, const std::string& interval);
+void SaveBrushStrokeToDb(const BrushStroke& stroke);
+void DeleteBrushStrokeFromDb(size_t id);
+std::vector<BrushStroke> LoadBrushStrokesFromDb(const std::string& timeframe);
+void SaveHorizontalLineToDb(const HorizontalLine& line);
+void DeleteHorizontalLineFromDb(size_t id);
+std::vector<HorizontalLine> LoadHorizontalLinesFromDb(const std::string& timeframe);
+void SaveRectangleDrawingToDb(const RectangleDrawing& rectDraw);
+void DeleteRectangleDrawingFromDb(size_t id);
+std::vector<RectangleDrawing> LoadRectangleDrawingsFromDb(const std::string& timeframe);
+void SaveTextLabelToDb(const TextLabel& label);
+void UpdateTextLabelInDb(const TextLabel& label);
+void DeleteTextLabelFromDb(size_t id);
+std::vector<TextLabel> LoadTextLabelsFromDb(const std::string& timeframe);
+LRESULT CALLBACK InputDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_INITDIALOG: {
+            std::pair<std::wstring, std::wstring>* dialogData = reinterpret_cast<std::pair<std::wstring, std::wstring>*>(lParam);
+            SetWindowTextW(hDlg, dialogData->first.c_str());
+            g_hInputEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", dialogData->second.c_str(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                10, 10, 280, 25, hDlg, (HMENU)1001, GetModuleHandle(NULL), NULL);
+            CreateWindowW(NULL, L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                80, 45, 60, 25, hDlg, (HMENU)IDOK, GetModuleHandle(NULL), NULL);
+            CreateWindowW(NULL, L"Annuler", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                160, 45, 60, 25, hDlg, (HMENU)IDCANCEL, GetModuleHandle(NULL), NULL);
+            SetFocus(g_hInputEdit);
+            return TRUE;
+        }
+        case WM_COMMAND: {
+            switch (LOWORD(wParam)) {
+                case IDOK: {
+                    int len = GetWindowTextLengthW(g_hInputEdit);
+                    if (len > 0) {
+                        g_inputDialogResult.resize(len);
+                        GetWindowTextW(g_hInputEdit, &g_inputDialogResult[0], len + 1);
+                    } else {
+                        g_inputDialogResult.clear();
+                    }
+                    DestroyWindow(hDlg);
+                    return TRUE;
+                }
+                case IDCANCEL: {
+                    g_inputDialogResult.clear();
+                    DestroyWindow(hDlg);
+                    return TRUE;
+                }
+            }
+            break;
+        }
+        case WM_CLOSE: {
+            g_inputDialogResult.clear();
+            DestroyWindow(hDlg);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+std::wstring GetInputTextFromUser(HWND hwnd, const std::wstring& prompt, const std::wstring& defaultText) {
+    static bool classRegistered = false;
+    if (!classRegistered) {
+        WNDCLASSEXW wc = {0};
+        wc.cbSize = sizeof(WNDCLASSEXW);
+        wc.lpfnWndProc = InputDialogProc;
+        wc.hInstance = GetModuleHandle(NULL);
+        wc.lpszClassName = L"InputDialogClass";
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        RegisterClassExW(&wc);
+        classRegistered = true;
+    }
+
+    std::pair<std::wstring, std::wstring> dialogData = {prompt, defaultText};
+    g_inputDialogResult.clear();
+    HWND hDlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+        L"InputDialogClass", prompt.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        (GetSystemMetrics(SM_CXSCREEN) - 300) / 2,
+        (GetSystemMetrics(SM_CYSCREEN) - 100) / 2,
+        300, 100, hwnd, NULL, GetModuleHandle(NULL),
+        reinterpret_cast<LPVOID>(&dialogData)
+    );
+    if (!hDlg) return L"";
+
+    EnableWindow(hwnd, FALSE);
+
+    MSG msg;
+    BOOL bRet;
+    while ((bRet = GetMessage(&msg, NULL, 0, 0)) != 0) {
+        if (bRet == -1) break;
+        if (IsWindow(hDlg) && IsDialogMessage(hDlg, &msg)) {
+            // Message handled
+        } else {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+        if (!IsWindow(hDlg)) break;
+    }
+
+    EnableWindow(hwnd, TRUE);
+    SetForegroundWindow(hwnd);
+    return g_inputDialogResult;
+}
+
+std::string GetStockDataFromBinance(const std::string& symbol, const std::string& apiKey, const std::string& interval) {
+    HINTERNET hInternet = InternetOpen("BinanceClient", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    if (!hInternet) {
+        std::cerr << "Erreur : InternetOpen a échoué. Code d'erreur : " << GetLastError() << std::endl;
+        return "";
+    }
+
+    std::string url = "/api/v3/klines?symbol=" + symbol + "&interval=" + interval + "&limit=500";
+    HINTERNET hConnect = InternetConnectA(hInternet, "api.binance.com", INTERNET_DEFAULT_HTTPS_PORT, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!hConnect) {
+        std::cerr << "Erreur de connexion à Binance. Code d'erreur : " << GetLastError() << std::endl;
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    HINTERNET hRequest = HttpOpenRequestA(hConnect, "GET", url.c_str(), NULL, NULL, NULL, INTERNET_FLAG_SECURE, 0);
+    if (!hRequest) {
+        std::cerr << "Erreur : HttpOpenRequest a échoué. Code d'erreur : " << GetLastError() << std::endl;
+        InternetCloseHandle(hConnect);
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    if (!HttpSendRequestA(hRequest, NULL, 0, NULL, 0)) {
+        std::cerr << "Erreur lors de l'envoi de la requête : " << GetLastError() << std::endl;
+        InternetCloseHandle(hRequest);
+        InternetCloseHandle(hConnect);
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    char buffer[4096];
+    DWORD bytesRead;
+    std::ostringstream response;
+    while (InternetReadFile(hRequest, buffer, sizeof(buffer), &bytesRead) && bytesRead != 0) {
+        response.write(buffer, bytesRead);
+    }
+
+    InternetCloseHandle(hRequest);
+    InternetCloseHandle(hConnect);
+    InternetCloseHandle(hInternet);
+
+    return response.str();
+}
+
+void ParseCandleData(const std::string& jsonData) {
+    candles.clear();
+    try {
+        auto j = json::parse(jsonData);
+        if (!j.is_array()) {
+            std::cerr << "Erreur : La réponse JSON de Binance n'est pas un tableau."
+            << std::endl;
+            return;
+        }
+        std::vector<CandleData> tempCandles;
+        for (const auto& kline : j) {
+            if (!kline.is_array() || kline.size() < 11) {
+                std::cerr << "Avertissement : Élément kline malformé ou incomplet."
+                << std::endl;
+                continue;
+            }
+            try {
+                long timestampMs = kline[0].get<long>();
+                double open = std::stod(kline[1].get<std::string>());
+                double high = std::stod(kline[2].get<std::string>());
+                double low = std::stod(kline[3].get<std::string>());
+                double close = std::stod(kline[4].get<std::string>());
+                double volume = std::stod(kline[5].get<std::string>());
+                long buyerVolume = std::stol(kline[9].get<std::string>());
+                long sellerVolume = volume - buyerVolume;
+                tempCandles.push_back(CandleData{ timestampMs / 1000, open, high, low, close, volume, buyerVolume, sellerVolume });
+            } catch (const std::exception& inner_e) {
+                std::cerr << "Erreur lors de l'extraction des données de bougie Binance : " << inner_e.what() << std::endl;
+            }
+        }
+        candles = tempCandles;
+    } catch (const json::parse_error& e) {
+        std::cerr << "Erreur lors de l'analyse JSON (Binance) : " << e.what() << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "Erreur lors de l'analyse des données JSON (Binance générique) : " << e.what() << std::endl;
+    }
+}
+
+void GenerateDummyData(int numCandles, const std::string& interval) {
+    candles.clear();
+    std::mt19937 rng(std::time(nullptr));
+    std::uniform_real_distribution<double> priceDist(200.0, 300.0);
+    std::uniform_real_distribution<double> changeDist(-5.0, 5.0);
+    std::uniform_int_distribution<long> volumeDist(100000, 5000000);
+
+    double lastClose = priceDist(rng);
+    long intervalSeconds = 0;
+    if (interval.back() == 'm') {
+        intervalSeconds = std::stoi(interval.substr(0, interval.length() - 1)) * 60;
+    } else if (interval.back() == 'h') {
+        intervalSeconds = std::stoi(interval.substr(0, interval.length() - 1)) * 60 * 60;
+    } else if (interval.back() == 'd') {
+        intervalSeconds = std::stoi(interval.substr(0, interval.length() - 1)) * 24 * 60 * 60;
+    } else if (interval.back() == 'w') {
+        intervalSeconds = std::stoi(interval.substr(0, interval.length() - 1)) * 7 * 24 * 60 * 60;
+    } else {
+        intervalSeconds = 5 * 60;
+    }
+
+    for (int i = 0; i < numCandles; ++i) {
+        CandleData c;
+        c.timestamp = std::time(nullptr) - (numCandles - 1 - i) * intervalSeconds;
+        c.open = lastClose;
+        c.close = c.open + changeDist(rng);
+        c.high = std::max({c.open, c.close, c.open + std::abs(changeDist(rng) / 2.0)});
+        c.low = std::min({c.open, c.close, c.open - std::abs(changeDist(rng) / 2.0)});
+        c.volume = volumeDist(rng);
+        
+        if (c.close >= c.open) {
+            c.buyerVolume = c.volume * (0.5 + (static_cast<double>(rand()) / RAND_MAX) * 0.4);
+            c.sellerVolume = c.volume - c.buyerVolume;
+        } else {
+            c.sellerVolume = c.volume * (0.5 + (static_cast<double>(rand()) / RAND_MAX) * 0.4);
+            c.buyerVolume = c.volume - c.sellerVolume;
+        }
+
+        c.open = std::clamp(c.open, 150.0, 350.0);
+        c.close = std::clamp(c.close, 150.0, 350.0);
+        c.high = std::clamp(c.high, 150.0, 350.0);
+        c.low = std::clamp(c.low, 150.0, 350.0);
+        candles.push_back(c);
+        lastClose = c.close;
+    }
+    std::cerr << "Génération de " << numCandles << " bougies de données de test pour l'intervalle " << interval << "."
+    << std::endl;
+}
+
+void DrawCandlestickChart(Graphics& g, const RECT& rect) {
+    float margin = 40.0f;
+    float w = static_cast<float>(rect.right - rect.left) - margin * 2;
+    float h = static_cast<float>(rect.bottom - rect.top) - margin * 2;
+    float chartAreaHeight = h;
+    float chartAreaWidth = w;
+    float priceAxisWidth = 80.0f;
+    float timeAxisHeight = 30.0f;
+    // Déclarer ces variables en dehors du bloc if pour qu'elles soient dans la portée de la fonction
+    RectF chartDrawArea(static_cast<float>(rect.left) + margin,
+                        static_cast<float>(rect.top) + margin,
+                        chartAreaWidth - priceAxisWidth,
+                        chartAreaHeight - timeAxisHeight);
+
+    // Déclarer chartAreaX et chartAreaY ici
+    float chartAreaX = static_cast<float>(rect.left) + margin;
+    float chartAreaY = static_cast<float>(rect.top) + margin;
+
+    if (candles.empty()) return;
+    float rawCandleWidth = chartDrawArea.Width / candles.size();
+    float currentCandleWidth = rawCandleWidth * g_zoomLevel;
+    if (currentCandleWidth < 1.0f) currentCandleWidth = 1.0f;
+
+    int startIndex = static_cast<int>(std::floor(-g_scrollOffset / currentCandleWidth));
+    int endIndex = static_cast<int>(std::ceil((chartDrawArea.Width - g_scrollOffset) / currentCandleWidth));
+    startIndex = std::clamp(startIndex, 0, static_cast<int>(candles.size()) - 1);
+    endIndex = std::clamp(endIndex, 0, static_cast<int>(candles.size()) - 1);
+
+    if (startIndex > endIndex) return;
+
+    double maxPrice = candles[startIndex].high;
+    double minPrice = candles[startIndex].low;
+    for (int i = startIndex; i <= endIndex; ++i) {
+        if (candles[i].high > maxPrice) maxPrice = candles[i].high;
+        if (candles[i].low < minPrice) minPrice = candles[i].low;
+    }
+
+    double priceRange = maxPrice - minPrice;
+    if (priceRange == 0) priceRange = 1.0f;
+    double pricePadding = priceRange * 0.1;
+    maxPrice += pricePadding;
+    minPrice -= pricePadding;
+    priceRange = maxPrice - minPrice;
+
+    g_globalMinPrice = minPrice;
+    g_globalMaxPrice = maxPrice;
+    g_globalPriceRange = priceRange;
+
+    Pen redPen(Color(255, 255, 0, 0), 1);
+    Pen greenPen(Color(255, 0, 255, 0), 1);
+    SolidBrush redBrush(Color(255, 255, 0, 0));
+    SolidBrush greenBrush(Color(255, 0, 255, 0));
+    for (int i = startIndex; i <= endIndex; ++i) {
+        float x = chartDrawArea.X + (i * currentCandleWidth) + g_scrollOffset;
+        if (currentCandleWidth < 1.0f) continue;
+        float yOpen = chartDrawArea.Y + chartDrawArea.Height * (1 - (static_cast<float>(candles[i].open) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+        float yClose = chartDrawArea.Y + chartDrawArea.Height * (1 - (static_cast<float>(candles[i].close) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+        float yHigh = chartDrawArea.Y + chartDrawArea.Height * (1 - (static_cast<float>(candles[i].high) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+        float yLow = chartDrawArea.Y + chartDrawArea.Height * (1 - (static_cast<float>(candles[i].low) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+        Pen* pen = (candles[i].close >= candles[i].open) ? &greenPen : &redPen;
+        SolidBrush* brush = (candles[i].close >= candles[i].open) ? &greenBrush : &redBrush;
+        g.DrawLine(pen, PointF(x + currentCandleWidth / 2, yHigh), PointF(x + currentCandleWidth / 2, yLow));
+        float top = std::min(yOpen, yClose);
+        float height = std::abs(yClose - yOpen);
+        if (height < 1) height = 1;
+        g.FillRectangle(brush, x, top, currentCandleWidth - 1, height);
+    }
+    
+    Pen axisPen(Color(255, 200, 200, 200), 1);
+    g.DrawLine(&axisPen, chartDrawArea.GetRight(), chartDrawArea.GetTop(), chartDrawArea.GetRight(), chartDrawArea.GetBottom());
+    g.DrawLine(&axisPen, chartDrawArea.GetLeft(), chartDrawArea.GetBottom(), chartDrawArea.GetRight(), chartDrawArea.GetBottom());
+    
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleRegular, UnitPixel);
+    SolidBrush textBrush(Color(255, 200, 200, 200));
+
+    StringFormat priceStringFormat;
+    priceStringFormat.SetAlignment(StringAlignmentNear);
+    int numLabelsY = 5;
+    for (int i = 0; i <= numLabelsY; ++i) {
+        double price = minPrice + (maxPrice - minPrice) * i / numLabelsY;
+        float yPos = chartDrawArea.Y + chartDrawArea.Height * (1 - (static_cast<float>(price) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+        std::wstringstream ss;
+        ss.precision(2);
+        ss << std::fixed << price;
+        std::wstring priceStr = ss.str();
+        g.DrawString(priceStr.c_str(), -1, &font, PointF(chartDrawArea.GetRight() + 5, yPos - 7), &priceStringFormat, &textBrush);
+    }
+    
+    StringFormat timeStringFormat;
+    timeStringFormat.SetAlignment(StringAlignmentCenter);
+    timeStringFormat.SetLineAlignment(StringAlignmentNear);
+    int numLabelsX = 4;
+    for (int i = 0; i <= numLabelsX; ++i) {
+        int candleIndex = startIndex + (endIndex - startIndex) * i / numLabelsX;
+        if (candleIndex < 0 || candleIndex >= candles.size()) continue;
+        CandleData currentCandle = candles[candleIndex];
+        std::time_t time = currentCandle.timestamp;
+        std::tm* tm = std::localtime(&time);
+        
+        std::wstringstream ssTime;
+        if (g_currentInterval == "1m" || g_currentInterval == "5m" || g_currentInterval == "15m") {
+            ssTime << std::put_time(tm, L"%H:%M\n%d/%m");
+        } else if (g_currentInterval == "1h" || g_currentInterval == "4h") {
+            ssTime << std::put_time(tm, L"%H:%M\n%d/%m");
+        } else if (g_currentInterval == "1d" || g_currentInterval == "1w") {
+            ssTime << std::put_time(tm, L"%d/%m/%Y");
+        } else {
+            ssTime << std::put_time(tm, L"%H:%M\n%d/%m");
+        }
+        
+        std::wstring timeStr = ssTime.str();
+        float xPos = chartAreaX + (candleIndex * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+        if (xPos >= chartDrawArea.GetLeft() && xPos <= chartDrawArea.GetRight()) {
+            g.DrawString(timeStr.c_str(), -1, &font, PointF(xPos, chartDrawArea.GetBottom() + 5), &timeStringFormat, &textBrush);
+        }
+    }
+    
+    Pen indicatorPen(Color(255, 255, 255, 0), 1.5f);
+    if (g_indicatorsEnabled[INDICATOR_EMA50] && !g_ema50.empty()) {
+        indicatorPen.SetColor(Color(255, 255, 255, 0));
+        for (int i = startIndex; i < endIndex; ++i) {
+            if (i + 1 >= g_ema50.size()) continue;
+            float x1 = chartAreaX + (i * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y1 = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(g_ema50[i]) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+            float x2 = chartAreaX + ((i + 1) * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y2 = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(g_ema50[i+1]) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+            g.DrawLine(&indicatorPen, PointF(x1, y1), PointF(x2, y2));
+        }
+    }
+    if (g_indicatorsEnabled[INDICATOR_EMA100] && !g_ema100.empty()) {
+        indicatorPen.SetColor(Color(255, 0, 255, 255));
+        for (int i = startIndex; i < endIndex; ++i) {
+            if (i + 1 >= g_ema100.size()) continue;
+            float x1 = chartAreaX + (i * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y1 = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(g_ema100[i]) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+            float x2 = chartAreaX + ((i + 1) * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y2 = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(g_ema100[i+1]) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+            g.DrawLine(&indicatorPen, PointF(x1, y1), PointF(x2, y2));
+        }
+    }
+    if (g_indicatorsEnabled[INDICATOR_EMA200] && !g_ema200.empty()) {
+        indicatorPen.SetColor(Color(255, 255, 0, 255));
+        for (int i = startIndex; i < endIndex; ++i) {
+            if (i + 1 >= g_ema200.size()) continue;
+            float x1 = chartAreaX + (i * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y1 = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(g_ema200[i]) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+            float x2 = chartAreaX + ((i + 1) * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y2 = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(g_ema200[i+1]) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+            g.DrawLine(&indicatorPen, PointF(x1, y1), PointF(x2, y2));
+        }
+    }
+    if (g_indicatorsEnabled[INDICATOR_VWAP] && !g_vwap.empty()) {
+        indicatorPen.SetColor(Color(255, 0, 255, 0));
+        for (int i = startIndex; i < endIndex; ++i) {
+            if (i + 1 >= g_vwap.size()) continue;
+            float x1 = chartAreaX + (i * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y1 = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(g_vwap[i]) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+            float x2 = chartAreaX + ((i + 1) * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+            float y2 = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(g_vwap[i+1]) - static_cast<float>(minPrice)) / static_cast<float>(priceRange));
+            g.DrawLine(&indicatorPen, PointF(x1, y1), PointF(x2, y2));
+        }
+    }
+    
+    if (g_indicatorsEnabled[INDICATOR_ORDERBLOCK]) {
+        DrawOrderBlocks(g, rect);
+    }
+}
+
+void DrawBackgroundSelector(Graphics& g, const RECT& rect) {
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentCenter);
+    stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+    float buttonWidth = 80.0f;
+    float buttonHeight = 25.0f;
+    float padding = 5.0f;
+    float startX = static_cast<float>(rect.right) - (buttonWidth + padding) * BG_COUNT - 5;
+    float startY = static_cast<float>(rect.top) + padding;
+    std::vector<std::wstring> bgNames = {L"Gris", L"Bleu", L"Noir"};
+    g_backgroundButtonsRects.resize(BG_COUNT);
+    for (size_t i = 0; i < BG_COUNT; ++i) {
+        float x = startX + i * (buttonWidth + padding);
+        RECT buttonRect = {static_cast<LONG>(x), static_cast<LONG>(startY),
+                           static_cast<LONG>(x + buttonWidth), static_cast<LONG>(startY + buttonHeight)};
+        g_backgroundButtonsRects[i] = buttonRect;
+
+        Color bgColor(100, 50, 50, 50);
+        Color textColor(255, 200, 200, 200);
+        if (g_currentBackground == static_cast<BackgroundColorOption>(i)) {
+            bgColor = Color(255, 0, 120, 215);
+            textColor = Color(255, 255, 255, 255);
+        } else if (i == g_hoveredBackgroundButton) {
+            bgColor = Color(200, 80, 80, 80);
+        }
+
+        SolidBrush bgBrush(bgColor);
+        g.FillRectangle(&bgBrush, x, startY, buttonWidth, buttonHeight);
+        Pen borderPen(Color(255, 100, 100, 100), 1);
+        g.DrawRectangle(&borderPen, x, startY, buttonWidth, buttonHeight);
+        SolidBrush textBrush(textColor);
+        RectF textLayoutRect(x, startY, buttonWidth, buttonHeight);
+        g.DrawString(bgNames[i].c_str(), -1, &font, textLayoutRect, &stringFormat, &textBrush);
+    }
+}
+
+void DrawTimeframeSelector(Graphics& g, const RECT& rect) {
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentCenter);
+    stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+    float buttonWidth = 50.0f;
+    float buttonHeight = 25.0f;
+    float padding = 5.0f;
+    float startX = static_cast<float>(rect.left) + padding;
+    float startY = static_cast<float>(rect.top) + padding;
+
+    g_timeframeButtonRects.resize(g_timeframeStrings.size());
+    for (size_t i = 0; i < g_timeframeStrings.size(); ++i) {
+        float x = startX + i * (buttonWidth + padding);
+        RECT buttonRect = {static_cast<LONG>(x), static_cast<LONG>(startY),
+                           static_cast<LONG>(x + buttonWidth), static_cast<LONG>(startY + buttonHeight)};
+        g_timeframeButtonRects[i] = buttonRect;
+
+        Color bgColor(100, 50, 50, 50);
+        Color textColor(255, 200, 200, 200);
+        if (g_currentInterval == g_timeframeStrings[i]) {
+            bgColor = Color(255, 0, 120, 215);
+            textColor = Color(255, 255, 255, 255);
+        } else if (i == g_hoveredTimeframeButton) {
+            bgColor = Color(200, 80, 80, 80);
+        }
+
+        SolidBrush bgBrush(bgColor);
+        g.FillRectangle(&bgBrush, x, startY, buttonWidth, buttonHeight);
+        Pen borderPen(Color(255, 100, 100, 100), 1);
+        g.DrawRectangle(&borderPen, x, startY, buttonWidth, buttonHeight);
+        SolidBrush textBrush(textColor);
+        RectF textLayoutRect(x, startY, buttonWidth, buttonHeight);
+        g.DrawString(std::wstring(g_timeframeStrings[i].begin(), g_timeframeStrings[i].end()).c_str(), -1, &font, textLayoutRect, &stringFormat, &textBrush);
+    }
+}
+
+void DrawDrawingToolsSelector(Graphics& g, const RECT& rect) {
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentCenter);
+    stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+    float buttonWidth = 70.0f;
+    float buttonHeight = 25.0f;
+    float padding = 5.0f;
+    float startX = static_cast<float>(rect.left) + padding;
+    float startY = static_cast<float>(rect.top) + padding;
+    std::vector<std::wstring> toolNames = {L"Aucun", L"Pinceau", L"Ligne H", L"Rectangle", L"Buy", L"Sell", L"Supprimer"};
+    g_toolButtonRects.resize(toolNames.size());
+    for (size_t i = 0; i < toolNames.size(); ++i) {
+        float x = startX + i * (buttonWidth + padding);
+        RECT buttonRect = {static_cast<LONG>(x), static_cast<LONG>(startY),
+                           static_cast<LONG>(x + buttonWidth), static_cast<LONG>(startY + buttonHeight)};
+        g_toolButtonRects[i] = buttonRect;
+
+        Color bgColor(100, 50, 50, 50);
+        Color textColor(255, 200, 200, 200);
+        if (g_currentTool == static_cast<DrawingTool>(i)) {
+            if (static_cast<DrawingTool>(i) == TOOL_BUY) bgColor = Color(255, 0, 180, 0);
+            else if (static_cast<DrawingTool>(i) == TOOL_SELL) bgColor = Color(255, 215, 0, 0);
+            else if (static_cast<DrawingTool>(i) == TOOL_DELETE) bgColor = Color(255, 255, 100, 0);
+            else bgColor = Color(255, 0, 120, 215);
+            textColor = Color(255, 255, 255, 255);
+        } else if (i == g_hoveredToolButton) {
+            bgColor = Color(200, 80, 80, 80);
+        }
+
+        SolidBrush bgBrush(bgColor);
+        g.FillRectangle(&bgBrush, x, startY, buttonWidth, buttonHeight);
+        Pen borderPen(Color(255, 100, 100, 100), 1);
+        g.DrawRectangle(&borderPen, x, startY, buttonWidth, buttonHeight);
+        SolidBrush textBrush(textColor);
+        RectF textLayoutRect(x, startY, buttonWidth, buttonHeight);
+        g.DrawString(toolNames[i].c_str(), -1, &font, textLayoutRect, &stringFormat, &textBrush);
+    }
+}
+
+void DrawIndicatorsSelector(Graphics& g, const RECT& rect) {
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentCenter);
+    stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+    float buttonWidth = 70.0f;
+    float buttonHeight = 25.0f;
+    float padding = 5.0f;
+    float startX = static_cast<float>(rect.left) + padding;
+    float startY = static_cast<float>(rect.top) + padding;
+    std::vector<std::wstring> indicatorNames = {L"EMA50", L"EMA100", L"EMA200", L"VWAP", L"OB"};
+    g_indicatorButtonRects.resize(indicatorNames.size());
+
+    for (size_t i = 0; i < indicatorNames.size(); ++i) {
+        float x = startX + i * (buttonWidth + padding);
+        RECT buttonRect = {static_cast<LONG>(x), static_cast<LONG>(startY),
+                           static_cast<LONG>(x + buttonWidth), static_cast<LONG>(startY + buttonHeight)};
+        g_indicatorButtonRects[i] = buttonRect;
+
+        Color bgColor(100, 50, 50, 50);
+        Color textColor(255, 200, 200, 200);
+        if (g_indicatorsEnabled[i]) {
+            bgColor = Color(255, 0, 180, 0);
+            textColor = Color(255, 255, 255, 255);
+        } else if (i == g_hoveredIndicatorButton) {
+            bgColor = Color(200, 80, 80, 80);
+        }
+
+        SolidBrush bgBrush(bgColor);
+        g.FillRectangle(&bgBrush, x, startY, buttonWidth, buttonHeight);
+        Pen borderPen(Color(255, 100, 100, 100), 1);
+        g.DrawRectangle(&borderPen, x, startY, buttonWidth, buttonHeight);
+        SolidBrush textBrush(textColor);
+        RectF textLayoutRect(x, startY, buttonWidth, buttonHeight);
+        g.DrawString(indicatorNames[i].c_str(), -1, &font, textLayoutRect, &stringFormat, &textBrush);
+    }
+}
+
+void DrawUserDrawings(Graphics& g, const RECT& chartRect) {
+    float margin = 40.0f;
+    float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+    float chartAreaWidth = w - 80.0f;
+    float currentCandleWidth = (candles.empty() ? 1.0f : (chartAreaWidth / candles.size()) * g_zoomLevel);
+    // Déclarer chartAreaX et chartAreaY ici pour DrawUserDrawings
+    float chartAreaX = static_cast<float>(chartRect.left) + margin;
+    float chartAreaY = static_cast<float>(chartRect.top) + margin;
+
+
+    for (const auto& stroke : g_brushStrokes) {
+        if (stroke.timeframe != g_currentInterval) continue;
+        Pen brushPen(stroke.color, stroke.thickness);
+        std::vector<PointF> screenPoints;
+        for(const auto& cp : stroke.chartPoints) {
+            screenPoints.push_back(ChartPointToScreen(cp, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset));
+        }
+        for (size_t i = 0; i < screenPoints.size() - 1; ++i) {
+            g.DrawLine(&brushPen, screenPoints[i], screenPoints[i+1]);
+        }
+    }
+    if (g_currentTool == TOOL_BRUSH && GetCapture() == GetActiveWindow()) {
+        Pen currentBrushPen(g_currentBrushStroke.color, g_currentBrushStroke.thickness);
+        std::vector<PointF> screenPoints;
+        for(const auto& cp : g_currentBrushStroke.chartPoints) {
+            screenPoints.push_back(ChartPointToScreen(cp, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset));
+        }
+        for (size_t i = 0; i < screenPoints.size() - 1; ++i) {
+            g.DrawLine(&currentBrushPen, screenPoints[i], screenPoints[i+1]);
+        }
+    }
+
+    for (const auto& line : g_horizontalLines) {
+        if (line.timeframe != g_currentInterval) continue;
+        Pen linePen(line.color, 2);
+        float screenY = ChartPointToScreen({0, (float)line.price}, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset).Y;
+        g.DrawLine(&linePen, margin, screenY, static_cast<float>(chartRect.right) - margin - 80.0f, screenY);
+    }
+
+    for (const auto& rectDraw : g_rectangles) {
+        if (rectDraw.timeframe != g_currentInterval) continue;
+        Pen rectPen(rectDraw.color, 2);
+        PointF screenP1 = ChartPointToScreen(rectDraw.p1_chart, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        PointF screenP2 = ChartPointToScreen(rectDraw.p2_chart, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        g.DrawRectangle(&rectPen, std::min(screenP1.X, screenP2.X), std::min(screenP1.Y, screenP2.Y),
+                        std::abs(screenP1.X - screenP2.X), std::abs(screenP1.Y - screenP2.Y));
+    }
+    if (g_currentTool == TOOL_RECTANGLE && g_isDrawingRectangle && GetCapture() == GetActiveWindow()) {
+        Pen currentRectPen(g_currentRectangleDrawing.color, 2);
+        PointF screenP1 = ChartPointToScreen(g_currentRectangleDrawing.p1_chart, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        PointF screenP2 = ChartPointToScreen(g_currentRectangleDrawing.p2_chart, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        g.DrawRectangle(&currentRectPen, std::min(screenP1.X, screenP2.X), std::min(screenP1.Y, screenP2.Y),
+                        std::abs(screenP1.X - screenP2.X), std::abs(screenP1.Y - screenP2.Y));
+    }
+
+    FontFamily fontFamily(L"Arial");
+    Font textFont(&fontFamily, 12, FontStyleBold, UnitPixel);
+    StringFormat stringFormat;
+    stringFormat.SetAlignment(StringAlignmentNear);
+    for (const auto& label : g_textLabels) {
+        if (label.timeframe != g_currentInterval) continue;
+        SolidBrush textBrush(label.color);
+        PointF screenPos = ChartPointToScreen(label.chartPosition, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+        g.DrawString(label.text.c_str(), -1, &textFont, screenPos, &stringFormat, &textBrush);
+    }
+}
+
+Color getColor(bool isBullish, bool isInvalidated) {
+    if (isInvalidated) {
+        return Color(255, 169, 169, 169);
+    }
+    if (isBullish) {
+        return Color(255, 8, 153, 129);
+    } else {
+        return Color(255, 242, 54, 104);
+    }
+}
+
+bool DoBlocksOverlap(const OrderBlockInfo& a, const OrderBlockInfo& b) {
+    bool priceOverlap = !(a.low > b.high || a.high < b.low);
+    long aEnd = a.isValid ? LONG_MAX : a.endTime;
+    long bEnd = b.isValid ? LONG_MAX : b.endTime;
+    bool timeOverlap = !(a.startTime > bEnd || aEnd < b.startTime);
+    return priceOverlap && timeOverlap;
+}
+
+void CombineOrderBlocks() {
+    vector<OrderBlockInfo> combinedBlocks;
+    vector<bool> merged(g_orderBlocks.size(), false);
+    for (size_t i = 0; i < g_orderBlocks.size(); i++) {
+        if (merged[i]) continue;
+        OrderBlockInfo combined = g_orderBlocks[i];
+        bool foundMerge;
+
+        do {
+            foundMerge = false;
+            for (size_t j = 0; j < g_orderBlocks.size(); j++) {
+                if (i == j || merged[j] || g_orderBlocks[j].isBullish != combined.isBullish) continue;
+                if (DoBlocksOverlap(combined, g_orderBlocks[j])) {
+                    combined.high = max(combined.high, g_orderBlocks[j].high);
+                    combined.low = min(combined.low, g_orderBlocks[j].low);
+                    combined.startTime = min(combined.startTime, g_orderBlocks[j].startTime);
+                    
+                    if (!g_orderBlocks[j].isValid) {
+                        combined.isValid = false;
+                        combined.endTime = max(combined.endTime, g_orderBlocks[j].endTime);
+                    }
+                    
+                    combined.volume += g_orderBlocks[j].volume;
+                    combined.highVolume += g_orderBlocks[j].highVolume;
+                    combined.lowVolume += g_orderBlocks[j].lowVolume;
+                    
+                    if (g_orderBlocks[j].timeframe != combined.timeframe) {
+                        combined.combinedTimeframes.push_back(g_orderBlocks[j].timeframe);
+                    }
+                    for (const auto& tf : g_orderBlocks[j].combinedTimeframes) {
+                        if (find(combined.combinedTimeframes.begin(),
+                                 combined.combinedTimeframes.end(), tf) == combined.combinedTimeframes.end()) {
+                            combined.combinedTimeframes.push_back(tf);
+                        }
+                    }
+                    
+                    merged[j] = true;
+                    foundMerge = true;
+                }
+            }
+        } while (foundMerge);
+        combinedBlocks.push_back(combined);
+    }
+
+    g_orderBlocks = combinedBlocks;
+}
+
+void SortOrderBlocks() {
+    sort(g_orderBlocks.begin(), g_orderBlocks.end(), [](const OrderBlockInfo& a, const OrderBlockInfo& b) {
+        if (a.isValid != b.isValid) return a.isValid;
+        if (a.volume != b.volume) return a.volume > b.volume;
+        return a.startTime < b.startTime;
+    });
+}
+
+void DetectInvalidatedBlocks(std::vector<OrderBlockInfo>& blocks, const std::vector<CandleData>& currentCandles) {
+    for (auto& block : blocks) {
+        if (!block.isValid) continue;
+        for (const auto& candle : currentCandles) {
+            if (candle.timestamp <= block.startTime) continue;
+            if (block.isBullish) {
+                if (candle.low < block.low) {
+                    block.isValid = false;
+                    block.endTime = candle.timestamp;
+                    break;
+                }
+            } else {
+                if (candle.high > block.high) {
+                    block.isValid = false;
+                    block.endTime = candle.timestamp;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// MODIFIÉ: Logique de détection des Order Blocks avec une taille fixe uniformisée
+void DetectOrderBlocks(const std::vector<CandleData>& candles) {
+    g_orderBlocks.clear();
+    // Calcule l'ATR sur une période plus large pour une taille d'OB plus stable
+    CalculateATR(candles, g_atrPeriodForOB);
+    if (candles.size() < g_swingLength * 2 + 1 || g_atrValues.empty()) return;
+    
+    // NOUVEAU: Utilisation d'une moyenne de l'ATR sur la période visible pour uniformiser la taille
+    double averageATR = 0.0;
+    // On utilise la dernière valeur ATR pour une meilleure réactivité
+    double obSize = g_atrValues.back() * g_obAtrMultiplier;
+
+    for (size_t i = g_swingLength; i < candles.size() - g_swingLength - 1; i++) {
+
+        // Bullish Order Block (Bougie baissière avant un mouvement haussier impulsif)
+        if (candles[i].close < candles[i].open && 
+            candles[i+1].close > candles[i+1].open && 
+            candles[i+1].high > candles[i].high && 
+            candles[i+1].low > candles[i].low) 
+        {
+            OrderBlockInfo ob;
+            ob.startTime = candles[i].timestamp;
+            ob.isBullish = true;
+            ob.isValid = true;
+            ob.timeframe = g_currentInterval;
+            
+            // Définir la taille de l'OB de manière uniforme en utilisant l'ATR moyen
+            ob.low = candles[i].low;
+            ob.high = candles[i].low + obSize;
+            
+            ob.volume = candles[i].volume;
+            ob.highVolume = candles[i].buyerVolume;
+            ob.lowVolume = candles[i].sellerVolume;
+            
+            ob.startCandleIndex = i;
+            ob.endCandleIndex = i + 1;
+            
+            g_orderBlocks.push_back(ob);
+        }
+
+        // Bearish Order Block (Bougie haussière avant un mouvement baissier impulsif)
+        if (candles[i].close > candles[i].open && 
+            candles[i+1].close < candles[i+1].open && 
+            candles[i+1].low < candles[i].low && 
+            candles[i+1].high < candles[i].high)
+        {
+            OrderBlockInfo ob;
+            ob.startTime = candles[i].timestamp;
+            ob.isBullish = false;
+            ob.isValid = true;
+            ob.timeframe = g_currentInterval;
+            
+            // Définir la taille de l'OB de manière uniforme en utilisant l'ATR moyen
+            ob.high = candles[i].high;
+            ob.low = candles[i].high - obSize;
+            
+            ob.volume = candles[i].volume;
+            ob.highVolume = candles[i].buyerVolume;
+            ob.lowVolume = candles[i].sellerVolume;
+            
+            ob.startCandleIndex = i;
+            ob.endCandleIndex = i + 1;
+            
+            g_orderBlocks.push_back(ob);
+        }
+    }
+
+    DetectInvalidatedBlocks(g_orderBlocks, candles);
+    CombineOrderBlocks();
+    SortOrderBlocks();
+}
+
+double CalculateTrueRange(const CandleData& current, const CandleData& previous) {
+    return max({
+        current.high - current.low,
+        abs(current.high - previous.close),
+        abs(current.low - previous.close)
+    });
+}
+
+// MODIFIÉ: Correction de la boucle
+void CalculateATR(const std::vector<CandleData>& candles, int period) {
+    if (candles.size() < period) {
+        g_atrValues.clear();
+        return;
+    }
+
+    g_atrValues.assign(candles.size(), 0.0);
+    double sumTR = 0.0;
+    for (int i = 1; i < period; i++) {
+        sumTR += CalculateTrueRange(candles[i], candles[i-1]);
+    }
+    g_atrValues[period-1] = sumTR / period;
+
+    for (size_t i = period; i < candles.size(); i++) {
+        double tr = CalculateTrueRange(candles[i], candles[i-1]);
+        g_atrValues[i] = (g_atrValues[i-1] * (period - 1) + tr) / period;
+    }
+}
+
+// MODIFIÉ: Augmentation de la taille de la police des textes de l'Order Block
+void DrawOrderBlocks(Graphics& g, const RECT& chartRect) {
+    if (candles.empty() || g_globalPriceRange == 0) return;
+    float margin = 40.0f;
+    float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+    float h = static_cast<float>(chartRect.bottom - chartRect.top) - margin * 2;
+    float chartAreaWidth = w - 80.0f;
+    // Espace pour l'axe des prix
+    float chartAreaHeight = h - 30.0f;
+    // Espace pour l'axe du temps
+    float chartAreaX = static_cast<float>(chartRect.left) + margin;
+    float chartAreaY = static_cast<float>(chartRect.top) + margin;
+
+    float currentCandleWidth = (candles.empty() ? 1.0f : (chartAreaWidth / candles.size()) * g_zoomLevel);
+    if (currentCandleWidth < 1.0f) currentCandleWidth = 1.0f; // S'assurer qu'il y a une largeur minimale
+
+    for (auto& block : g_orderBlocks) {
+        // Calcul des positions X basées sur les index de bougies
+        float xStartScreen = chartAreaX + (block.startCandleIndex * currentCandleWidth) + g_scrollOffset;
+        // Si le bloc est valide, il s'étend jusqu'à la fin de la zone de dessin visible
+        // Sinon, il s'étend jusqu'à l'index de bougie où il a été invalidé.
+        float xEndScreen;
+        if (block.isValid) {
+            xEndScreen = chartAreaX + chartAreaWidth;
+        } else {
+            // Trouver l'index de la bougie la plus proche du timestamp d'invalidation
+            long invalidationCandleIndex = -1;
+            for(size_t i = 0; i < candles.size(); ++i) {
+                if (candles[i].timestamp >= block.endTime) {
+                    invalidationCandleIndex = i;
+                    break;
+                }
+            }
+            if (invalidationCandleIndex == -1) { // Si l'invalidation est après la dernière bougie visible
+                xEndScreen = chartAreaX + chartAreaWidth;
+            } else {
+                xEndScreen = chartAreaX + (invalidationCandleIndex * currentCandleWidth) + g_scrollOffset + currentCandleWidth;
+            }
+        }
+
+        // S'assurer que le bloc est dans la zone visible
+        // Ajuster les limites pour ne pas dessiner en dehors du cadre du graphique
+        xStartScreen = max(xStartScreen, chartAreaX);
+        xEndScreen = min(xEndScreen, chartAreaX + chartAreaWidth);
+
+        if (xEndScreen <= xStartScreen) continue;
+        // Ne pas dessiner si le bloc est hors écran ou de largeur nulle
+
+        // Calcul des positions Y
+        float topScreenY = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(block.high) - static_cast<float>(g_globalMinPrice)) / static_cast<float>(g_globalPriceRange));
+        float bottomScreenY = chartAreaY + chartAreaHeight * (1 - (static_cast<float>(block.low) - static_cast<float>(g_globalMinPrice)) / static_cast<float>(g_globalPriceRange));
+        float rectHeight = bottomScreenY - topScreenY;
+        if (rectHeight < 1) rectHeight = 1; // Hauteur minimale pour la visibilité
+
+        // Couleurs
+        // J'ai ajusté l'alpha (premier paramètre) pour les couleurs valides et invalidées pour plus de distinction
+        Color fillColor = block.isBullish ?
+            (block.isValid ? Color(180, 9, 153, 129) : Color(100, 169, 169, 169)) : // Vert (valide) / Gris transparent (invalidé)
+            (block.isValid ? Color(180, 242, 54, 70) : Color(100, 169, 169, 169));
+        // Rouge (valide) / Gris transparent (invalidé)
+
+        SolidBrush brush(fillColor);
+        RectF mainRect(xStartScreen, topScreenY, xEndScreen - xStartScreen, rectHeight);
+        g.FillRectangle(&brush, mainRect);
+        
+        // Bordures
+        Color borderColor = block.isBullish ?
+            Color(255, 0, 128, 0) : Color(255, 128, 0, 0); // Bordures plus opaques
+        Pen pen(borderColor, 1.5f);
+        // Épaisseur légèrement augmentée
+        g.DrawRectangle(&pen, mainRect);
+        // NOUVEAU : Dessin de la barre de volume "combat"
+        // Déclarer barHeight ici pour qu'il soit dans la portée de la fonction
+        float barHeight = 0.0f;
+        if (block.volume > 0) {
+            float totalVolume = static_cast<float>(block.highVolume + block.lowVolume);
+            // Utilise highVolume/lowVolume
+            float buyerRatio = (totalVolume > 0) ?
+                (static_cast<float>(block.highVolume) / totalVolume) : 0.0f;
+            float sellerRatio = (totalVolume > 0) ? (static_cast<float>(block.lowVolume) / totalVolume) : 0.0f;
+            barHeight = std::min(mainRect.Height * 0.2f, 15.0f); // Hauteur max de 15px pour la barre, un peu plus grande
+            float barY = mainRect.Y + mainRect.Height - barHeight - 2;
+            // Position en bas du rectangle de l'OB
+
+            // S'assurer que la largeur de la barre est raisonnable et centrée
+            float currentBarWidth = mainRect.Width * 0.8f;
+            // 80% de la largeur de l'OB
+            float barXOffset = (mainRect.Width - currentBarWidth) / 2;
+            // Centrer la barre
+
+            // Volume Acheteur (Vert)
+            SolidBrush buyerBrush(Color(255, 0, 255, 0));
+            // Vert vif pour le combat
+            g.FillRectangle(&buyerBrush, mainRect.X + barXOffset, barY, currentBarWidth * buyerRatio, barHeight);
+            // Volume Vendeur (Rouge)
+            SolidBrush sellerBrush(Color(255, 255, 0, 0));
+            // Rouge vif pour le combat
+            g.FillRectangle(&sellerBrush, mainRect.X + barXOffset + (currentBarWidth * buyerRatio), barY, currentBarWidth * sellerRatio, barHeight);
+            
+            // CODE MODIFIÉ POUR AFFICHER LE VOLUME EN POURCENTAGE
+            std::wstringstream ssVolume;
+            ssVolume.precision(0);
+            ssVolume << L"V: " << std::fixed << (buyerRatio * 100.0f) << L"%/ " << (sellerRatio * 100.0f) << L"%";
+            std::wstring volumeStr = ssVolume.str();
+            
+            // NOUVEAU: Augmentation de la taille du texte pour les labels de volume
+            Font volumeFont(L"Arial", 10, FontStyleBold, UnitPixel);
+            SolidBrush volumeTextBrush(Color(255, 255, 255, 255));
+            StringFormat volumeFormat;
+            volumeFormat.SetAlignment(StringAlignmentCenter);
+            volumeFormat.SetLineAlignment(StringAlignmentFar);
+
+            RectF volumeTextRect(mainRect.X, mainRect.Y, mainRect.Width, mainRect.Height - barHeight - 5);
+            g.DrawString(volumeStr.c_str(), -1, &volumeFont, volumeTextRect, &volumeFormat, &volumeTextBrush);
+        }
+
+        // Texte d'information (OB, Broken) - Ajuster sa position pour ne pas chevaucher la barre de volume
+        wstringstream wss;
+        wss << L"OB";
+        if (!block.combinedTimeframes.empty()) {
+            wss << L" [";
+            for (size_t i = 0; i < block.combinedTimeframes.size(); i++) {
+                if (i > 0) wss << L"+";
+                wss << std::wstring(block.combinedTimeframes[i].begin(), block.combinedTimeframes[i].end());
+            }
+            wss << L"]";
+        }
+        
+        if (!block.isValid) {
+            wss << L" (Broken)";
+        }
+
+        // La hauteur de la zone de texte doit prendre en compte barHeight
+        // NOUVEAU: Augmentation de la taille de la police pour le label "OB"
+        Font font(L"Arial", min(16.0f, (mainRect.Height - barHeight - 5) / 2.5f), FontStyleBold, UnitPixel);
+        // Police plus grande et en gras pour le label OB
+        StringFormat format;
+        format.SetAlignment(StringAlignmentCenter);
+        format.SetLineAlignment(StringAlignmentCenter);
+        SolidBrush textBrush(Color(255, 255, 255, 255)); // Texte blanc pour le contraste
+        
+        RectF textLayoutRect(mainRect.X, mainRect.Y, mainRect.Width, mainRect.Height - barHeight - 5);
+        // Zone au-dessus de la barre de volume
+        g.DrawString(wss.str().c_str(), -1, &font, textLayoutRect, &format, &textBrush);
+    }
+}
+
+void CalculateAllIndicators() {
+    if (candles.empty()) {
+        g_ema50.clear();
+        g_ema100.clear();
+        g_ema200.clear();
+        g_vwap.clear();
+        g_orderBlocks.clear();
+        g_atrValues.clear(); // Clear ATR values too
+        return;
+    }
+    g_ema50 = calculateEMA(50);
+    g_ema100 = calculateEMA(100);
+    g_ema200 = calculateEMA(200);
+    g_vwap = calculateVWAP();
+    DetectOrderBlocks(candles);
+    // This will now correctly use g_atrValues
+}
+
+std::vector<double> calculateEMA(int period) {
+    std::vector<double> ema(candles.size());
+    if (candles.empty() || period <= 0 || period > candles.size()) return ema;
+    double multiplier = 2.0 / (period + 1);
+    double sum = 0;
+    for (int i = 0; i < period; ++i) sum += candles[i].close;
+    ema[period - 1] = sum / period;
+    for (int i = period; i < candles.size(); ++i) {
+        ema[i] = ((candles[i].close - ema[i-1]) * multiplier) + ema[i-1];
+    }
+    return ema;
+}
+
+std::vector<double> calculateVWAP() {
+    std::vector<double> vwap(candles.size());
+    if (candles.empty()) return vwap;
+    double cumulativeTPV = 0;
+    long cumulativeVolume = 0;
+    for (size_t i = 0; i < candles.size(); ++i) {
+        double typicalPrice = (candles[i].high + candles[i].low + candles[i].close) / 3.0;
+        cumulativeTPV += typicalPrice * candles[i].volume;
+        cumulativeVolume += candles[i].volume;
+        if (cumulativeVolume > 0) {
+            vwap[i] = cumulativeTPV / cumulativeVolume;
+        } else {
+            vwap[i] = candles[i].close;
+        }
+    }
+    return vwap;
+}
+
+void FetchAndParseData(const std::string& symbol, const std::string& apiKey, const std::string& interval) {
+    // Try loading from DB first
+    std::vector<CandleData> loadedCandles = LoadCandlesFromDb(symbol, interval);
+    if (!loadedCandles.empty()) {
+        candles = loadedCandles;
+        std::cerr << "Données de bougies chargées depuis la base de données pour " << symbol << " " << interval << std::endl;
+    } else {
+        std::string rawJson = GetStockDataFromBinance(symbol, apiKey, interval);
+        if (rawJson.empty()) {
+            std::cerr << "Erreur : Impossible de récupérer les données de Binance. Tentative de génération de données de test."
+            << std::endl;
+            GenerateDummyData(200, interval);
+        } else {
+            std::cerr << "Réponse JSON de Binance (tronquée) : " << rawJson.substr(0, std::min((size_t)200, rawJson.length())) << "..." << std::endl;
+            ParseCandleData(rawJson);
+            if (candles.empty()) {
+                std::cerr << "Aucune bougie parsée depuis l'API. Tentative de génération de données de test."
+                << std::endl;
+                GenerateDummyData(200, interval);
+            }
+        }
+        // Save newly fetched/generated candles to DB
+        if (!candles.empty()) {
+            SaveCandlesToDb(symbol, interval, candles);
+        }
+    }
+
+    std::cerr << "Nombre final de bougies chargées/générées : " << candles.size() << std::endl;
+    if (!candles.empty()) {
+        g_globalMaxPrice = candles[0].high;
+        g_globalMinPrice = candles[0].low;
+        for (const auto& candle : candles) {
+            if (candle.high > g_globalMaxPrice) g_globalMaxPrice = candle.high;
+            if (candle.low < g_globalMinPrice) g_globalMinPrice = candle.low;
+        }
+        g_globalPriceRange = g_globalMaxPrice - g_globalMinPrice;
+        if (g_globalPriceRange == 0) g_globalPriceRange = 1.0;
+        double globalPadding = g_globalPriceRange * 0.1;
+        g_globalMaxPrice += globalPadding;
+        g_globalMinPrice -= globalPadding;
+        g_globalPriceRange = g_globalMaxPrice - g_globalMinPrice;
+        if (g_globalPriceRange == 0) g_globalPriceRange = 1.0;
+    } else {
+        g_globalMinPrice = 0.0;
+        g_globalMaxPrice = 1.0;
+        g_globalPriceRange = 1.0;
+    }
+
+    g_scrollOffset = 0.0f;
+    g_zoomLevel = 1.0f;
+    g_currentTool = TOOL_NONE;
+    g_isDrawingRectangle = false;
+    g_isMovingText = false;
+    g_selectedTextLabelIndex = -1;
+    CalculateAllIndicators();
+
+    // Load drawings for the current timeframe
+    g_brushStrokes = LoadBrushStrokesFromDb(g_currentInterval);
+    g_horizontalLines = LoadHorizontalLinesFromDb(g_currentInterval);
+    g_rectangles = LoadRectangleDrawingsFromDb(g_currentInterval);
+    g_textLabels = LoadTextLabelsFromDb(g_currentInterval);
+}
+
+PointF ChartPointToScreen(ChartPoint chartPoint, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange, float scrollOffset) {
+    float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+    float h = static_cast<float>(chartRect.bottom - chartRect.top) - margin * 2;
+    float chartAreaWidth = w - 80.0f;
+    float chartAreaHeight = h - 30.0f;
+    float chartAreaX = static_cast<float>(chartRect.left) + margin;
+    float chartAreaY = static_cast<float>(chartRect.top) + margin;
+    float screenX = chartAreaX + (chartPoint.candleIndexFloat * currentCandleWidth) + scrollOffset;
+    float screenY = chartAreaY + chartAreaHeight * (1 - (chartPoint.priceFloat - static_cast<float>(globalMinPrice)) / static_cast<float>(globalPriceRange));
+    return PointF(screenX, screenY);
+}
+
+ChartPoint ScreenToChartPoint(PointF screenPoint, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange, float scrollOffset) {
+    float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+    float h = static_cast<float>(chartRect.bottom - chartRect.top) - margin * 2;
+    float chartAreaWidth = w - 80.0f;
+    float chartAreaHeight = h - 30.0f;
+    float chartAreaX = static_cast<float>(chartRect.left) + margin;
+    float chartAreaY = static_cast<float>(chartRect.top) + margin;
+    float relativeX = screenPoint.X - (chartAreaX + scrollOffset);
+    float relativeY = screenPoint.Y - chartAreaY;
+    float candleIndexFloat = (relativeX / currentCandleWidth);
+    float priceFloat = static_cast<float>(globalMinPrice) + static_cast<float>(globalPriceRange) * (1 - (relativeY / chartAreaHeight));
+    return {candleIndexFloat, priceFloat};
+}
+
+bool IsPointInRect(int x, int y, const RECT& rect) {
+    return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+}
+
+bool IsPointOnTextLabel(PointF mousePos, const TextLabel& label, Graphics& g, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange) {
+    FontFamily fontFamily(L"Arial");
+    Font textFont(&fontFamily, 12, FontStyleBold, UnitPixel);
+    RectF textBounds;
+    HDC hdc = GetDC(NULL);
+    Graphics tempG(hdc);
+    tempG.MeasureString(label.text.c_str(), -1, &textFont, PointF(0, 0), &textBounds);
+    ReleaseDC(NULL, hdc);
+    PointF screenPos = ChartPointToScreen(label.chartPosition, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset);
+    RectF actualBounds(screenPos.X, screenPos.Y, textBounds.Width, textBounds.Height);
+    return actualBounds.Contains(mousePos);
+}
+
+bool IsPointOnHorizontalLine(PointF mousePos, const HorizontalLine& line, float tolerance, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange) {
+    float screenY = ChartPointToScreen({0, (float)line.price}, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset).Y;
+    float chartLeft = static_cast<float>(chartRect.left) + margin;
+    float chartRight = static_cast<float>(chartRect.right) - margin - 80.0f;
+    return mousePos.X >= chartLeft && mousePos.X <= chartRight && std::abs(mousePos.Y - screenY) <= tolerance;
+}
+
+bool IsPointInRectangleDrawing(PointF mousePos, const RectangleDrawing& rectDraw, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange) {
+    PointF screenP1 = ChartPointToScreen(rectDraw.p1_chart, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset);
+    PointF screenP2 = ChartPointToScreen(rectDraw.p2_chart, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset);
+    RectF actualRect(std::min(screenP1.X, screenP2.X), std::min(screenP1.Y, screenP2.Y),
+                     std::abs(screenP1.X - screenP2.X), std::abs(screenP1.Y - screenP2.Y));
+    return actualRect.Contains(mousePos);
+}
+
+bool IsPointNearBrushStroke(PointF mousePos, const BrushStroke& stroke, float tolerance, const RECT& chartRect, float margin, float currentCandleWidth, double globalMinPrice, double globalPriceRange) {
+    if (stroke.chartPoints.size() < 2) return false;
+    std::vector<PointF> screenPoints;
+    for(const auto& cp : stroke.chartPoints) {
+        screenPoints.push_back(ChartPointToScreen(cp, chartRect, margin, currentCandleWidth, globalMinPrice, globalPriceRange, g_scrollOffset));
+    }
+    for (size_t i = 0; i < screenPoints.size() - 1; ++i) {
+        PointF p1 = screenPoints[i];
+        PointF p2 = screenPoints[i+1];
+        float dx = p2.X - p1.X;
+        float dy = p2.Y - p1.Y;
+        float lenSq = dx * dx + dy * dy;
+        if (lenSq == 0) {
+            if (std::sqrt(std::pow(mousePos.X - p1.X, 2) + std::pow(mousePos.Y - p1.Y, 2)) <= tolerance) return true;
+            continue;
+        }
+        float t = ((mousePos.X - p1.X) * dx + (mousePos.Y - p1.Y) * dy) / lenSq;
+        t = std::clamp(t, 0.0f, 1.0f);
+        PointF closestPoint(p1.X + t * dx, p1.Y + t * dy);
+        float distSq = std::pow(mousePos.X - closestPoint.X, 2) + std::pow(mousePos.Y - closestPoint.Y, 2);
+        if (std::sqrt(distSq) <= tolerance) return true;
+    }
+    return false;
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            break;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            Graphics g(hdc);
+
+            RECT clientRect;
+            GetClientRect(hwnd, &clientRect);
+            Color backgroundColor;
+            if (g_currentBackground == BG_GREY) {
+                backgroundColor = Color(255, 30, 30, 30);
+            } else if (g_currentBackground == BG_BLUE) {
+                backgroundColor = Color(255, 10, 15, 30);
+            } else {
+                backgroundColor = Color(255, 0, 0, 0);
+            }
+
+            Bitmap backBuffer(clientRect.right, clientRect.bottom, &g);
+            Graphics* bufferGraphics = Graphics::FromImage(&backBuffer);
+            bufferGraphics->Clear(backgroundColor);
+
+            int topBarHeight = 35;
+            int secondBarHeight = 35;
+            int thirdBarHeight = 35;
+            RECT timeframeSelectorRect = {clientRect.left, clientRect.top, clientRect.right, clientRect.top + topBarHeight};
+            RECT drawingToolsSelectorRect = {clientRect.left, clientRect.top + topBarHeight, clientRect.right, clientRect.top + topBarHeight + secondBarHeight};
+            RECT indicatorsSelectorRect = {clientRect.left, clientRect.top + topBarHeight + secondBarHeight, clientRect.right, clientRect.top + topBarHeight + secondBarHeight + thirdBarHeight};
+            RECT backgroundSelectorRect = {clientRect.left, clientRect.top, clientRect.right, clientRect.top + topBarHeight};
+            
+            RECT chartRect = {clientRect.left, clientRect.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRect.right, clientRect.bottom};
+            DrawTimeframeSelector(*bufferGraphics, timeframeSelectorRect);
+            DrawDrawingToolsSelector(*bufferGraphics, drawingToolsSelectorRect);
+            DrawIndicatorsSelector(*bufferGraphics, indicatorsSelectorRect);
+            DrawBackgroundSelector(*bufferGraphics, backgroundSelectorRect);
+
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            
+            float currentCandleWidth = 0.0f;
+            int startIndex = 0;
+            int endIndex = 0;
+
+            if (!candles.empty()) {
+                float chartAreaWidth = w - 80.0f;
+                currentCandleWidth = (chartAreaWidth / candles.size()) * g_zoomLevel;
+                if (currentCandleWidth < 1.0f) currentCandleWidth = 1.0f;
+                startIndex = static_cast<int>(std::floor(-g_scrollOffset / currentCandleWidth));
+                endIndex = static_cast<int>(std::ceil((chartAreaWidth - g_scrollOffset) / currentCandleWidth));
+                startIndex = std::clamp(startIndex, 0, static_cast<int>(candles.size()) - 1);
+                endIndex = std::clamp(endIndex, 0, static_cast<int>(candles.size()) - 1);
+            }
+
+            if (candles.empty() || startIndex > endIndex) {
+                SolidBrush textBrush(Color(255, 200, 200, 200));
+                FontFamily fontFamily(L"Arial");
+                Font font(&fontFamily, 24, FontStyleRegular, UnitPixel);
+                StringFormat stringFormat;
+                stringFormat.SetAlignment(StringAlignmentCenter);
+                stringFormat.SetLineAlignment(StringAlignmentCenter);
+                RectF layoutRect(static_cast<float>(chartRect.left), static_cast<float>(chartRect.top),
+                                 static_cast<float>(clientRect.right - clientRect.left), static_cast<float>(chartRect.bottom - chartRect.top));
+                bufferGraphics->DrawString(L"Chargement des données ou aucune donnée disponible...", -1, &font, layoutRect, &stringFormat, &textBrush);
+            } else {
+                DrawCandlestickChart(*bufferGraphics, chartRect);
+                DrawUserDrawings(*bufferGraphics, chartRect);
+
+                if (g_hoveredCandleIndex != -1 && g_hoveredCandleIndex >= startIndex && g_hoveredCandleIndex <= endIndex) {
+                    Pen crosshairPen(Color(150, 255, 255, 255), 1);
+                    crosshairPen.SetDashStyle(DashStyleDot);
+                    float hoveredX = (float)chartRect.left + margin + (g_hoveredCandleIndex * currentCandleWidth) + g_scrollOffset + currentCandleWidth / 2;
+                    bufferGraphics->DrawLine(&crosshairPen, hoveredX, static_cast<float>(chartRect.top) + margin, hoveredX, static_cast<float>(chartRect.bottom) - margin - 30.0f);
+                    bufferGraphics->DrawLine(&crosshairPen, static_cast<float>(chartRect.left) + margin, static_cast<float>(g_mouseHoverY), static_cast<float>(chartRect.right) - margin - 80.0f, static_cast<float>(g_mouseHoverY));
+                    
+                    CandleData hoveredCandle = candles[g_hoveredCandleIndex];
+                    std::time_t time = hoveredCandle.timestamp;
+                    std::tm* tm = std::localtime(&time);
+                    std::wstringstream tooltipSs;
+                    tooltipSs << L"Date: " << std::put_time(tm, L"%d/%m/%Y %H:%M") << L"\n"
+                              << L"O: " << std::fixed << std::setprecision(2) << hoveredCandle.open << L"\n"
+                              << L"H: " << std::fixed << std::setprecision(2) << hoveredCandle.high << L"\n"
+                              << L"L: " << std::fixed << std::setprecision(2) << hoveredCandle.low << L"\n"
+                              << L"C: " << std::fixed << std::setprecision(2) << hoveredCandle.close << L"\n"
+                              << L"V: " << hoveredCandle.volume;
+                    std::wstring tooltipStr = tooltipSs.str();
+                    SolidBrush tooltipBackgroundBrush(Color(200, 50, 50, 50));
+                    SolidBrush tooltipTextBrush(Color(255, 255, 255, 255));
+                    RectF textBounds;
+                    FontFamily fontFamily(L"Arial");
+                    Font tooltipFont(&fontFamily, 9, FontStyleRegular, UnitPixel);
+                    bufferGraphics->MeasureString(tooltipStr.c_str(), -1, &tooltipFont, PointF(0, 0), &textBounds);
+                    float tooltipWidth = textBounds.Width + 10;
+                    float tooltipHeight = textBounds.Height + 10;
+                    float tooltipX = hoveredX + 10;
+                    float tooltipY = static_cast<float>(g_mouseHoverY) - tooltipHeight / 2;
+                    if (tooltipX + tooltipWidth > chartRect.right - margin - 80.0f) tooltipX = hoveredX - tooltipWidth - 10;
+                    if (tooltipY < chartRect.top + margin) tooltipY = chartRect.top + margin;
+                    if (tooltipY + tooltipHeight > chartRect.bottom - margin - 30.0f) tooltipY = chartRect.bottom - margin - 30.0f - tooltipHeight;
+                    bufferGraphics->FillRectangle(&tooltipBackgroundBrush, tooltipX, tooltipY, tooltipWidth, tooltipHeight);
+                    bufferGraphics->DrawString(tooltipStr.c_str(), -1, &tooltipFont, PointF(tooltipX + 5, tooltipY + 5), &tooltipTextBrush);
+                }
+            }
+
+            g.DrawImage(&backBuffer, 0, 0);
+            delete bufferGraphics;
+            EndPaint(hwnd, &ps);
+            break;
+        }
+        case WM_SIZE:
+            InvalidateRect(hwnd, nullptr, TRUE);
+            break;
+        case WM_LBUTTONDOWN: {
+            int mouseX = LOWORD(lParam);
+            int mouseY = HIWORD(lParam);
+            PointF mousePos(static_cast<float>(mouseX), static_cast<float>(mouseY));
+
+            RECT clientRectForChart;
+            GetClientRect(hwnd, &clientRectForChart);
+            int topBarHeight = 35; int secondBarHeight = 35;
+            int thirdBarHeight = 35;
+            RECT chartRect = {clientRectForChart.left, clientRectForChart.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRectForChart.right, clientRectForChart.bottom};
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            float chartAreaWidth = w - 80.0f;
+            float currentCandleWidth = (candles.empty() ? 1.0f : (chartAreaWidth / candles.size()) * g_zoomLevel);
+            for (size_t i = 0; i < g_timeframeButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_timeframeButtonRects[i])) {
+                    if (g_currentInterval != g_timeframeStrings[i]) {
+                        g_currentInterval = g_timeframeStrings[i];
+                        std::string apiKey = LoadApiKey();
+                        FetchAndParseData("BTCUSDT", apiKey, g_currentInterval);
+                        InvalidateRect(hwnd, nullptr, TRUE);
+                    }
+                    return 0;
+                }
+            }
+
+            for (size_t i = 0; i < g_toolButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_toolButtonRects[i])) {
+                    g_currentTool = static_cast<DrawingTool>(i);
+                    g_isDrawingRectangle = false;
+                    g_isMovingText = false;
+                    g_selectedTextLabelIndex = -1;
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+            }
+
+            for (size_t i = 0; i < g_indicatorButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_indicatorButtonRects[i])) {
+                    g_indicatorsEnabled[i] = !g_indicatorsEnabled[i];
+                    CalculateAllIndicators();
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+            }
+            
+            for (size_t i = 0; i < g_backgroundButtonsRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_backgroundButtonsRects[i])) {
+                    g_currentBackground = static_cast<BackgroundColorOption>(i);
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+            }
+
+            if (PtInRect(&chartRect, {mouseX, mouseY})) {
+                if (g_currentTool == TOOL_BRUSH) {
+                    g_currentBrushStroke.chartPoints.clear();
+                    g_currentBrushStroke.color = Color(255, 255, 255, 255);
+                    g_currentBrushStroke.thickness = 2.0f;
+                    g_currentBrushStroke.timeframe = g_currentInterval;
+                    g_currentBrushStroke.chartPoints.push_back(ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset));
+                    SetCapture(hwnd);
+                } else if (g_currentTool == TOOL_HORIZONTAL_LINE) {
+                    HorizontalLine newLine;
+                    newLine.price = ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset).priceFloat;
+                    newLine.color = Color(255, 255, 0, 255);
+                    newLine.id = g_nextDrawingId++;
+                    newLine.timeframe = g_currentInterval;
+                    g_horizontalLines.push_back(newLine);
+                    SaveHorizontalLineToDb(newLine); // Save to DB
+                    g_currentTool = TOOL_NONE;
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                } else if (g_currentTool == TOOL_RECTANGLE) {
+                    g_currentRectangleDrawing.p1_chart = ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                    g_currentRectangleDrawing.p2_chart = g_currentRectangleDrawing.p1_chart;
+                    g_currentRectangleDrawing.color = Color(255, 255, 165, 0);
+                    g_currentRectangleDrawing.id = g_nextDrawingId++;
+                    g_currentRectangleDrawing.timeframe = g_currentInterval;
+                    g_isDrawingRectangle = true;
+                    SetCapture(hwnd);
+                } else if (g_currentTool == TOOL_BUY || g_currentTool == TOOL_SELL) {
+                    TextLabel newLabel;
+                    newLabel.chartPosition = ScreenToChartPoint(mousePos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                    newLabel.id = g_nextDrawingId++;
+                    newLabel.timeframe = g_currentInterval;
+                    if (g_currentTool == TOOL_BUY) {
+                        newLabel.text = L"Buy";
+                        newLabel.color = Color(255, 0, 255, 0);
+                    } else {
+                        newLabel.text = L"Sell";
+                        newLabel.color = Color(255, 255, 0, 0);
+                    }
+                    
+                    g_textLabels.push_back(newLabel);
+                    SaveTextLabelToDb(newLabel); // Save to DB
+                    g_currentTool = TOOL_NONE;
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                } else if (g_currentTool == TOOL_DELETE) {
+                    bool deleted = false;
+                    HDC hdcTemp = GetDC(NULL);
+                    Graphics tempG(hdcTemp);
+                    
+                    for (int i = g_textLabels.size() - 1; i >= 0; --i) {
+                        if (g_textLabels[i].timeframe == g_currentInterval && IsPointOnTextLabel(mousePos, g_textLabels[i], tempG, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                            DeleteTextLabelFromDb(g_textLabels[i].id);
+                            g_textLabels.erase(g_textLabels.begin() + i);
+                            deleted = true; break;
+                        }
+                    }
+                    if (deleted) { ReleaseDC(NULL, hdcTemp);
+                    InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+                    
+                    for (int i = g_rectangles.size() - 1; i >= 0; --i) {
+                        if (g_rectangles[i].timeframe == g_currentInterval && IsPointInRectangleDrawing(mousePos, g_rectangles[i], chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                            DeleteRectangleDrawingFromDb(g_rectangles[i].id);
+                            g_rectangles.erase(g_rectangles.begin() + i);
+                            deleted = true; break;
+                        }
+                    }
+                    if (deleted) { ReleaseDC(NULL, hdcTemp);
+                    InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+
+                    for (int i = g_horizontalLines.size() - 1; i >= 0; --i) {
+                        if (g_horizontalLines[i].timeframe == g_currentInterval && IsPointOnHorizontalLine(mousePos, g_horizontalLines[i], 5.0f, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                            DeleteHorizontalLineFromDb(g_horizontalLines[i].id); // Delete from DB
+                            g_horizontalLines.erase(g_horizontalLines.begin() + i);
+                            deleted = true; break;
+                        }
+                    }
+                    if (deleted) { ReleaseDC(NULL, hdcTemp);
+                    InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+
+                    for (int i = g_brushStrokes.size() - 1; i >= 0; --i) {
+                        if (g_brushStrokes[i].timeframe == g_currentInterval && IsPointNearBrushStroke(mousePos, g_brushStrokes[i], 5.0f, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                            DeleteBrushStrokeFromDb(g_brushStrokes[i].id); // Delete from DB
+                            g_brushStrokes.erase(g_brushStrokes.begin() + i);
+                            deleted = true; break;
+                        }
+                    }
+                    if (deleted) { ReleaseDC(NULL, hdcTemp);
+                    InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+                    
+                    ReleaseDC(NULL, hdcTemp);
+                } else if (g_currentTool == TOOL_NONE) {
+                    g_selectedTextLabelIndex = -1;
+                    HDC hdcTemp = GetDC(NULL);
+                    Graphics tempG(hdcTemp);
+                    for (size_t i = 0; i < g_textLabels.size(); ++i) {
+                        if (g_textLabels[i].timeframe == g_currentInterval && IsPointOnTextLabel(mousePos, g_textLabels[i], tempG, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                            g_selectedTextLabelIndex = i;
+                            g_isMovingText = true;
+                            PointF currentTextScreenPos = ChartPointToScreen(g_textLabels[i].chartPosition, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                            g_textDragOffset = PointF(mousePos.X - currentTextScreenPos.X, mousePos.Y - currentTextScreenPos.Y);
+                            SetCapture(hwnd);
+                            ReleaseDC(NULL, hdcTemp);
+                            return 0;
+                        }
+                    }
+                    ReleaseDC(NULL, hdcTemp);
+                    g_isPanning = true;
+                    g_lastMousePos.x = mouseX;
+                    g_lastMousePos.y = mouseY;
+                    SetCapture(hwnd);
+                }
+            } else {
+                g_isPanning = true;
+                g_lastMousePos.x = mouseX;
+                g_lastMousePos.y = mouseY;
+                SetCapture(hwnd);
+            }
+            break;
+        }
+        case WM_RBUTTONDOWN: {
+            int mouseX = LOWORD(lParam);
+            int mouseY = HIWORD(lParam);
+            PointF mousePos(static_cast<float>(mouseX), static_cast<float>(mouseY));
+
+            RECT clientRectForChart;
+            GetClientRect(hwnd, &clientRectForChart);
+            int topBarHeight = 35; int secondBarHeight = 35;
+            int thirdBarHeight = 35;
+            RECT chartRect = {clientRectForChart.left, clientRectForChart.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRectForChart.right, clientRectForChart.bottom};
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            float chartAreaWidth = w - 80.0f;
+            float currentCandleWidth = (candles.empty() ? 1.0f : (chartAreaWidth / candles.size()) * g_zoomLevel);
+            if (g_currentTool == TOOL_NONE && PtInRect(&chartRect, {mouseX, mouseY})) {
+                HDC hdcTemp = GetDC(NULL);
+                Graphics tempG(hdcTemp);
+                for (size_t i = 0; i < g_textLabels.size(); ++i) {
+                    if (g_textLabels[i].timeframe == g_currentInterval && IsPointOnTextLabel(mousePos, g_textLabels[i], tempG, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange)) {
+                        std::wstring newText = GetInputTextFromUser(hwnd, L"Renommer l'étiquette :", g_textLabels[i].text);
+                        if (!newText.empty()) {
+                            g_textLabels[i].text = newText;
+                            UpdateTextLabelInDb(g_textLabels[i]); // Update in DB
+                            InvalidateRect(hwnd, nullptr, TRUE);
+                        }
+                        ReleaseDC(NULL, hdcTemp);
+                        return 0;
+                    }
+                }
+                ReleaseDC(NULL, hdcTemp);
+            }
+            break;
+        }
+        case WM_LBUTTONUP: {
+            if (g_isDrawingRectangle) {
+                g_isDrawingRectangle = false;
+                g_rectangles.push_back(g_currentRectangleDrawing);
+                SaveRectangleDrawingToDb(g_currentRectangleDrawing); // Save to DB
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, TRUE);
+            }
+            if (g_currentTool == TOOL_BRUSH && GetCapture() == hwnd) {
+                if (!g_currentBrushStroke.chartPoints.empty()) {
+                    g_currentBrushStroke.id = g_nextDrawingId++;
+                    g_brushStrokes.push_back(g_currentBrushStroke);
+                    SaveBrushStrokeToDb(g_currentBrushStroke); // Save to DB
+                }
+                g_currentBrushStroke.chartPoints.clear();
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (g_isMovingText) {
+                g_isMovingText = false;
+                g_selectedTextLabelIndex = -1;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (g_isPanning) {
+                g_isPanning = false;
+                ReleaseCapture();
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            int mouseX = LOWORD(lParam);
+            int mouseY = HIWORD(lParam);
+            g_mouseHoverX = mouseX;
+            g_mouseHoverY = mouseY;
+
+            RECT clientRectForChart;
+            GetClientRect(hwnd, &clientRectForChart);
+            int topBarHeight = 35;
+            int secondBarHeight = 35; int thirdBarHeight = 35;
+            RECT chartRect = {clientRectForChart.left, clientRectForChart.top + topBarHeight + secondBarHeight + thirdBarHeight, clientRectForChart.right, clientRectForChart.bottom};
+            float margin = 40.0f;
+            float w = static_cast<float>(chartRect.right - chartRect.left) - margin * 2;
+            float chartAreaWidth = w - 80.0f;
+            float currentCandleWidth = (candles.empty() ? 1.0f : (chartAreaWidth / candles.size()) * g_zoomLevel);
+            if (PtInRect(&chartRect, {mouseX, mouseY})) {
+                ChartPoint chartPoint = ScreenToChartPoint(PointF(static_cast<float>(mouseX), static_cast<float>(mouseY)), chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                int candleIndex = static_cast<int>(chartPoint.candleIndexFloat);
+                if (candleIndex >= 0 && candleIndex < candles.size()) {
+                    g_hoveredCandleIndex = candleIndex;
+                } else {
+                    g_hoveredCandleIndex = -1;
+                }
+            } else {
+                g_hoveredCandleIndex = -1;
+            }
+
+            g_hoveredTimeframeButton = -1;
+            for (size_t i = 0; i < g_timeframeButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_timeframeButtonRects[i])) {
+                    g_hoveredTimeframeButton = i;
+                    break;
+                }
+            }
+
+            g_hoveredToolButton = -1;
+            for (size_t i = 0; i < g_toolButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_toolButtonRects[i])) {
+                    g_hoveredToolButton = i;
+                    break;
+                }
+            }
+
+            g_hoveredIndicatorButton = -1;
+            for (size_t i = 0; i < g_indicatorButtonRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_indicatorButtonRects[i])) {
+                    g_hoveredIndicatorButton = i;
+                    break;
+                }
+            }
+
+            g_hoveredBackgroundButton = -1;
+            for (size_t i = 0; i < g_backgroundButtonsRects.size(); ++i) {
+                if (IsPointInRect(mouseX, mouseY, g_backgroundButtonsRects[i])) {
+                    g_hoveredBackgroundButton = i;
+                    break;
+                }
+            }
+
+            if (g_isPanning) {
+                int dx = mouseX - g_lastMousePos.x;
+                int dy = mouseY - g_lastMousePos.y;
+                g_lastMousePos.x = mouseX;
+                g_lastMousePos.y = mouseY;
+                g_scrollOffset += dx;
+                InvalidateRect(hwnd, nullptr, TRUE);
+            } else if (g_isMovingText && g_selectedTextLabelIndex != -1 && g_selectedTextLabelIndex < g_textLabels.size()) {
+                PointF mousePos(static_cast<float>(mouseX), static_cast<float>(mouseY));
+                PointF newTextPos(mousePos.X - g_textDragOffset.X, mousePos.Y - g_textDragOffset.Y);
+                g_textLabels[g_selectedTextLabelIndex].chartPosition = ScreenToChartPoint(newTextPos, chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                InvalidateRect(hwnd, nullptr, TRUE);
+            } else if (g_currentTool == TOOL_BRUSH && GetCapture() == hwnd) {
+                g_currentBrushStroke.chartPoints.push_back(ScreenToChartPoint(PointF(static_cast<float>(mouseX), static_cast<float>(mouseY)), chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset));
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (g_isDrawingRectangle && GetCapture() == hwnd) {
+                g_currentRectangleDrawing.p2_chart = ScreenToChartPoint(PointF(static_cast<float>(mouseX), static_cast<float>(mouseY)), chartRect, margin, currentCandleWidth, g_globalMinPrice, g_globalPriceRange, g_scrollOffset);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        }
+        case WM_MOUSEWHEEL: {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float zoomFactor = 1.1f;
+            if (delta < 0) {
+                zoomFactor = 1.0f / zoomFactor;
+            }
+            g_zoomLevel *= zoomFactor;
+            g_zoomLevel = std::clamp(g_zoomLevel, 0.1f, 10.0f);
+            InvalidateRect(hwnd, nullptr, TRUE);
+            break;
+        }
+        case WM_DESTROY: {
+            // Clean up database connection on exit
+            if (g_db) {
+                delete g_db;
+                g_db = nullptr;
+            }
+            PostQuitMessage(0);
+        }
+        default:
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+    return 0;
+}
+
+std::string LoadApiKey() {
+    std::ifstream keyFile("api_key.txt");
+    if (keyFile.is_open()) {
+        std::string apiKey;
+        std::getline(keyFile, apiKey);
+        return apiKey;
+    }
+    return "";
+}
+
+// --- SQLite Database Implementations ---
+
+void InitDatabase() {
+    try {
+        g_db = new SQLite::Database("trading_data.db", SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        std::cerr << "Base de données ouverte avec succès." << std::endl;
+        CreateTables();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de l'initialisation de la base de données : " << e.what() << std::endl;
+        if (g_db) {
+            delete g_db;
+            g_db = nullptr;
+        }
+    }
+}
+
+void CreateTables() {
+    if (!g_db) return;
+    try {
+        g_db->exec("CREATE TABLE IF NOT EXISTS candles (symbol TEXT NOT NULL, interval TEXT NOT NULL, timestamp INTEGER NOT NULL, open REAL, high REAL, low REAL, close REAL, volume REAL, buyerVolume INTEGER, sellerVolume INTEGER, PRIMARY KEY (symbol, interval, timestamp));");
+        g_db->exec("CREATE TABLE IF NOT EXISTS brush_strokes (id INTEGER PRIMARY KEY, timeframe TEXT NOT NULL, color INTEGER, thickness REAL, points TEXT);");
+        g_db->exec("CREATE TABLE IF NOT EXISTS horizontal_lines (id INTEGER PRIMARY KEY, timeframe TEXT NOT NULL, price REAL, color INTEGER);");
+        g_db->exec("CREATE TABLE IF NOT EXISTS rectangle_drawings (id INTEGER PRIMARY KEY, timeframe TEXT NOT NULL, p1_candleIndex REAL, p1_price REAL, p2_candleIndex REAL, p2_price REAL, color INTEGER);");
+        g_db->exec("CREATE TABLE IF NOT EXISTS text_labels (id INTEGER PRIMARY KEY, timeframe TEXT NOT NULL, chart_pos_candleIndex REAL, chart_pos_price REAL, text TEXT, color INTEGER);");
+        std::cerr << "Tables créées ou vérifiées avec succès." << std::endl;
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la création des tables : " << e.what() << std::endl;
+    }
+}
+
+void SaveCandlesToDb(const std::string& symbol, const std::string& interval, const std::vector<CandleData>& candlesToSave) {
+    if (!g_db) return;
+    try {
+        SQLite::Transaction transaction(*g_db);
+        // Clear existing candles for this symbol and interval before inserting new ones
+        SQLite::Statement deleteQuery(*g_db, "DELETE FROM candles WHERE symbol = ? AND interval = ?");
+        deleteQuery.bind(1, symbol);
+        deleteQuery.bind(2, interval);
+        deleteQuery.exec();
+
+        SQLite::Statement insertQuery(*g_db, "INSERT INTO candles (symbol, interval, timestamp, open, high, low, close, volume, buyerVolume, sellerVolume) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        for (const auto& candle : candlesToSave) {
+            insertQuery.bind(1, symbol);
+            insertQuery.bind(2, interval);
+            insertQuery.bind(3, static_cast<long long>(candle.timestamp)); // Explicitly cast to long long
+            insertQuery.bind(4, candle.open);
+            insertQuery.bind(5, candle.high);
+            insertQuery.bind(6, candle.low);
+            insertQuery.bind(7, candle.close);
+            insertQuery.bind(8, candle.volume);
+            insertQuery.bind(9, static_cast<long long>(candle.buyerVolume));
+            insertQuery.bind(10, static_cast<long long>(candle.sellerVolume));
+            insertQuery.exec();
+            insertQuery.reset();
+            // Reset for next iteration
+        }
+        transaction.commit();
+        std::cerr << "Bougies sauvegardées dans la base de données." << std::endl;
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la sauvegarde des bougies : " << e.what() << std::endl;
+    }
+}
+
+std::vector<CandleData> LoadCandlesFromDb(const std::string& symbol, const std::string& interval) {
+    std::vector<CandleData> loadedCandles;
+    if (!g_db) return loadedCandles;
+    try {
+        SQLite::Statement query(*g_db, "SELECT timestamp, open, high, low, close, volume, buyerVolume, sellerVolume FROM candles WHERE symbol = ? AND interval = ? ORDER BY timestamp ASC");
+        query.bind(1, symbol);
+        query.bind(2, interval);
+        while (query.executeStep()) {
+            CandleData candle;
+            candle.timestamp = query.getColumn(0).getInt64();
+            candle.open = query.getColumn(1).getDouble();
+            candle.high = query.getColumn(2).getDouble();
+            candle.low = query.getColumn(3).getDouble();
+            candle.close = query.getColumn(4).getDouble();
+            candle.volume = query.getColumn(5).getDouble();
+            candle.buyerVolume = query.getColumn(6).getInt64();
+            candle.sellerVolume = query.getColumn(7).getInt64();
+            loadedCandles.push_back(candle);
+        }
+        std::cerr << "Bougies chargées depuis la base de données."
+        << std::endl;
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors du chargement des bougies : " << e.what() << std::endl;
+    }
+    return loadedCandles;
+}
+
+void SaveBrushStrokeToDb(const BrushStroke& stroke) {
+    if (!g_db) return;
+    try {
+        std::stringstream ss;
+        for (const auto& p : stroke.chartPoints) {
+            ss << p.candleIndexFloat << "," << p.priceFloat << ";";
+        }
+        std::string points_str = ss.str();
+        // Remove trailing semicolon if any
+        if (!points_str.empty()) points_str.pop_back();
+        SQLite::Statement query(*g_db, "INSERT INTO brush_strokes (id, timeframe, color, thickness, points) VALUES (?, ?, ?, ?, ?)");
+        query.bind(1, static_cast<long long>(stroke.id));
+        query.bind(2, stroke.timeframe);
+        query.bind(3, static_cast<int>(stroke.color.GetValue()));
+        query.bind(4, stroke.thickness);
+        query.bind(5, points_str);
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la sauvegarde du trait de pinceau : " << e.what() << std::endl;
+    }
+}
+
+void DeleteBrushStrokeFromDb(size_t id) {
+    if (!g_db) return;
+    try {
+        SQLite::Statement query(*g_db, "DELETE FROM brush_strokes WHERE id = ?");
+        query.bind(1, static_cast<long long>(id));
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la suppression du trait de pinceau : " << e.what() << std::endl;
+    }
+}
+
+std::vector<BrushStroke> LoadBrushStrokesFromDb(const std::string& timeframe) {
+    std::vector<BrushStroke> loadedStrokes;
+    if (!g_db) return loadedStrokes;
+    try {
+        SQLite::Statement query(*g_db, "SELECT id, color, thickness, points FROM brush_strokes WHERE timeframe = ?");
+        query.bind(1, timeframe);
+        while (query.executeStep()) {
+            BrushStroke stroke;
+            stroke.id = query.getColumn(0).getInt64();
+            stroke.timeframe = timeframe;
+            stroke.color = Color(query.getColumn(1).getInt());
+            stroke.thickness = query.getColumn(2).getDouble();
+            
+            std::string points_str = query.getColumn(3).getString();
+            std::stringstream ss(points_str);
+            std::string segment;
+            while (std::getline(ss, segment, ';')) {
+                if (segment.empty()) continue;
+                std::stringstream seg_ss(segment);
+                std::string coord;
+                float x = 0.0f, y = 0.0f;
+                // Initialize to avoid potential uninitialized read warnings
+                if (std::getline(seg_ss, coord, ',')) {
+                    x = std::stof(coord);
+                }
+                if (std::getline(seg_ss, coord, ',')) {
+                    y = std::stof(coord);
+                }
+                stroke.chartPoints.push_back({x, y});
+            }
+            loadedStrokes.push_back(stroke);
+        }
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors du chargement des traits de pinceau : " << e.what() << std::endl;
+    }
+    return loadedStrokes;
+}
+
+void SaveHorizontalLineToDb(const HorizontalLine& line) {
+    if (!g_db) return;
+    try {
+        SQLite::Statement query(*g_db, "INSERT INTO horizontal_lines (id, timeframe, price, color) VALUES (?, ?, ?, ?)");
+        query.bind(1, static_cast<long long>(line.id));
+        query.bind(2, line.timeframe);
+        query.bind(3, line.price);
+        query.bind(4, static_cast<int>(line.color.GetValue()));
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la sauvegarde de la ligne horizontale : " << e.what() << std::endl;
+    }
+}
+
+void DeleteHorizontalLineFromDb(size_t id) {
+    if (!g_db) return;
+    try {
+        SQLite::Statement query(*g_db, "DELETE FROM horizontal_lines WHERE id = ?");
+        query.bind(1, static_cast<long long>(id));
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la suppression de la ligne horizontale : " << e.what() << std::endl;
+    }
+}
+
+std::vector<HorizontalLine> LoadHorizontalLinesFromDb(const std::string& timeframe) {
+    std::vector<HorizontalLine> loadedLines;
+    if (!g_db) return loadedLines;
+    try {
+        SQLite::Statement query(*g_db, "SELECT id, price, color FROM horizontal_lines WHERE timeframe = ?");
+        query.bind(1, timeframe);
+        while (query.executeStep()) {
+            HorizontalLine line;
+            line.id = query.getColumn(0).getInt64();
+            line.timeframe = timeframe;
+            line.price = query.getColumn(1).getDouble();
+            line.color = Color(query.getColumn(2).getInt());
+            loadedLines.push_back(line);
+        }
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors du chargement des lignes horizontales : " << e.what() << std::endl;
+    }
+    return loadedLines;
+}
+
+void SaveRectangleDrawingToDb(const RectangleDrawing& rectDraw) {
+    if (!g_db) return;
+    try {
+        SQLite::Statement query(*g_db, "INSERT INTO rectangle_drawings (id, timeframe, p1_candleIndex, p1_price, p2_candleIndex, p2_price, color) VALUES (?, ?, ?, ?, ?, ?, ?)");
+        query.bind(1, static_cast<long long>(rectDraw.id));
+        query.bind(2, rectDraw.timeframe);
+        query.bind(3, rectDraw.p1_chart.candleIndexFloat);
+        query.bind(4, rectDraw.p1_chart.priceFloat);
+        query.bind(5, rectDraw.p2_chart.candleIndexFloat);
+        query.bind(6, rectDraw.p2_chart.priceFloat);
+        query.bind(7, static_cast<int>(rectDraw.color.GetValue()));
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la sauvegarde du rectangle : " << e.what() << std::endl;
+    }
+}
+
+void DeleteRectangleDrawingFromDb(size_t id) {
+    if (!g_db) return;
+    try {
+        SQLite::Statement query(*g_db, "DELETE FROM rectangle_drawings WHERE id = ?");
+        query.bind(1, static_cast<long long>(id));
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la suppression du rectangle : " << e.what() << std::endl;
+    }
+}
+
+std::vector<RectangleDrawing> LoadRectangleDrawingsFromDb(const std::string& timeframe) {
+    std::vector<RectangleDrawing> loadedRects;
+    if (!g_db) return loadedRects;
+    try {
+        SQLite::Statement query(*g_db, "SELECT id, p1_candleIndex, p1_price, p2_candleIndex, p2_price, color FROM rectangle_drawings WHERE timeframe = ?");
+        query.bind(1, timeframe);
+        while (query.executeStep()) {
+            RectangleDrawing rectDraw;
+            rectDraw.id = query.getColumn(0).getInt64();
+            rectDraw.timeframe = timeframe;
+            rectDraw.p1_chart.candleIndexFloat = query.getColumn(1).getDouble();
+            rectDraw.p1_chart.priceFloat = query.getColumn(2).getDouble();
+            rectDraw.p2_chart.candleIndexFloat = query.getColumn(3).getDouble();
+            rectDraw.p2_chart.priceFloat = query.getColumn(4).getDouble();
+            rectDraw.color = Color(query.getColumn(5).getInt());
+            loadedRects.push_back(rectDraw);
+        }
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors du chargement des rectangles : " << e.what() << std::endl;
+    }
+    return loadedRects;
+}
+
+void SaveTextLabelToDb(const TextLabel& label) {
+    if (!g_db) return;
+    try {
+        SQLite::Statement query(*g_db, "INSERT INTO text_labels (id, timeframe, chart_pos_candleIndex, chart_pos_price, text, color) VALUES (?, ?, ?, ?, ?, ?)");
+        query.bind(1, static_cast<long long>(label.id));
+        query.bind(2, label.timeframe);
+        query.bind(3, label.chartPosition.candleIndexFloat);
+        query.bind(4, label.chartPosition.priceFloat);
+        query.bind(5, std::string(label.text.begin(), label.text.end()));
+        query.bind(6, static_cast<int>(label.color.GetValue()));
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la sauvegarde du texte : " << e.what() << std::endl;
+    }
+}
+
+void UpdateTextLabelInDb(const TextLabel& label) {
+    if (!g_db) return;
+    try {
+        SQLite::Statement query(*g_db, "UPDATE text_labels SET chart_pos_candleIndex = ?, chart_pos_price = ?, text = ?, color = ? WHERE id = ?");
+        query.bind(1, label.chartPosition.candleIndexFloat);
+        query.bind(2, label.chartPosition.priceFloat);
+        query.bind(3, std::string(label.text.begin(), label.text.end()));
+        query.bind(4, static_cast<int>(label.color.GetValue()));
+        query.bind(5, static_cast<long long>(label.id));
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la mise à jour du texte : " << e.what() << std::endl;
+    }
+}
+
+void DeleteTextLabelFromDb(size_t id) {
+    if (!g_db) return;
+    try {
+        SQLite::Statement query(*g_db, "DELETE FROM text_labels WHERE id = ?");
+        query.bind(1, static_cast<long long>(id));
+        query.exec();
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors de la suppression du texte : " << e.what() << std::endl;
+    }
+}
+
+std::vector<TextLabel> LoadTextLabelsFromDb(const std::string& timeframe) {
+    std::vector<TextLabel> loadedLabels;
+    if (!g_db) return loadedLabels;
+    try {
+        SQLite::Statement query(*g_db, "SELECT id, chart_pos_candleIndex, chart_pos_price, text, color FROM text_labels WHERE timeframe = ?");
+        query.bind(1, timeframe);
+        while (query.executeStep()) {
+            TextLabel label;
+            label.id = query.getColumn(0).getInt64();
+            label.timeframe = timeframe;
+            label.chartPosition.candleIndexFloat = query.getColumn(1).getDouble();
+            label.chartPosition.priceFloat = query.getColumn(2).getDouble();
+            std::string text_str = query.getColumn(3).getString();
+            label.text = std::wstring(text_str.begin(), text_str.end());
+            label.color = Color(query.getColumn(4).getInt());
+            loadedLabels.push_back(label);
+        }
+    } catch (std::exception& e) {
+        std::cerr << "Erreur lors du chargement des textes : " << e.what() << std::endl;
+    }
+    return loadedLabels;
+}
+
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken;
+    GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
+    // Initialize SQLite Database
+    InitDatabase();
+
+    WNDCLASSEX wc = {0};
+    wc.cbSize = sizeof(WNDCLASSEX);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = "TradingViewClone";
+    RegisterClassEx(&wc);
+    HWND hwnd = CreateWindowEx(0, "TradingViewClone", "TradingView Clone - BTC/USDT",
+                               WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                               1200, 800, nullptr, nullptr, hInstance, nullptr);
+    if (hwnd == nullptr) {
+        return 0;
+    }
+
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+
+    std::string apiKey = LoadApiKey();
+    FetchAndParseData("BTCUSDT", apiKey, g_currentInterval);
+
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    GdiplusShutdown(gdiplusToken);
+    return static_cast<int>(msg.wParam);
+}

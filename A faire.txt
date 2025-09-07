@@ -1,0 +1,39 @@
+
+
+/src
+  main.cpp                  → point d’entrée du programme
+   enums.h
+   structs.h
+  /charts
+    Candlestick.h / .cpp    → gère les chandeliers, appelle VP et OrderBlock
+    Footprint.h / .cpp      → fenêtre footprint
+    Heatmap.h / .cpp        → fenêtre heatmap
+  /indicators
+    VolumeProfile.h / .cpp  → base VP (session & cumulative)
+    OrderBlock.h / .cpp     → logique des order blocks
+    Tape.h / .cpp           → tape (flux d’ordres)
+    TickStrike.h / .cpp     → outil tickstrike (alerte sur intensité du flux)
+  /tools
+    DrawingTools.h / .cpp   → lignes, rectangles, fibo, notes…
+
+
+A rajouter orderbook CVD SVP
+
+
+cd "C:\Users\bronn\Desktop\graphique c++"
+
+chmod +x build_run.sh   # rendre exécutable
+./build_run.sh
+
+
+g++ -std=c++17 -O2 \
+src/main.cpp \
+src/charts/*.cpp \
+src/indicators/*.cpp \
+src/tools/*.cpp \
+-Isrc \
+-o graphique.exe
+
+./graphique.exe
+
+

@@ -1,0 +1,104 @@
+// Amélioration et correction de la fonction de détection des Order Blocks
+void DetectOrderBlocks(const std::vector<CandleData>& candles) {
+    g_orderBlocks.clear();
+    CalculateATR(candles, g_atrPeriodForOB);
+    if (candles.empty() || g_atrValues.empty() || candles.size() < 3) return;
+    
+    // Calcul de l'ATR moyen pour le filtrage
+    double averageATR = 0.0;
+    if (!g_atrValues.empty()) {
+        averageATR = std::accumulate(g_atrValues.begin(), g_atrValues.end(), 0.0) / g_atrValues.size();
+    }
+    double minObSize = averageATR * 0.5; // Un OB doit avoir une taille minimale
+    double maxObSize = averageATR * 3.0; // Et une taille maximale
+
+    // Calcul du volume moyen pour le filtrage
+    double totalVolume = 0.0;
+    for (const auto& candle : candles) {
+        totalVolume += candle.volume;
+    }
+    double averageVolume = totalVolume / candles.size();
+
+    // Itérer sur les bougies, en laissant au moins deux bougies pour l'impulsion
+    for (size_t i = 0; i < candles.size() - 2; i++) {
+        const auto& obCandle = candles[i];
+        const auto& nextCandle = candles[i+1];
+        const auto& nextNextCandle = candles[i+2];
+
+        double obCandleSize = obCandle.high - obCandle.low;
+
+        // Si l'OB est trop petit ou trop grand, on le filtre
+        if (obCandleSize < minObSize || obCandleSize > maxObSize) {
+            continue;
+        }
+
+        // --- Détection de l'Order Block Haussier ---
+        // Un OB haussier est une bougie baissière (clôture < ouverture) qui est la dernière
+        // bougie baissière avant un mouvement haussier impulsif.
+        // La logique est la suivante : la dernière bougie baissière a un volume
+        // acheteur dominant (ce qui peut paraître contre-intuitif mais correspond
+        // à l'absorption de la pression vendeuse), puis le prix part à la hausse.
+        if (obCandle.close < obCandle.open && // C'est une bougie baissière
+            obCandle.buyerVolume > obCandle.sellerVolume * 1.5) // Volume acheteur dominant
+        {
+            // L'impulsion haussière : la bougie suivante casse le plus haut et clôture en hausse,
+            // et la suivante continue de monter.
+            if (nextCandle.high > obCandle.high && nextCandle.close > nextCandle.open) {
+                OrderBlockInfo ob;
+                ob.startTime = obCandle.timestamp;
+                ob.isBullish = true;
+                ob.isValid = true;
+                ob.timeframe = g_currentInterval;
+                
+                // L'OB est la bougie elle-même
+                ob.low = obCandle.low;
+                ob.high = obCandle.high;
+                
+                ob.volume = obCandle.volume;
+                ob.highVolume = obCandle.buyerVolume;
+                ob.lowVolume = obCandle.sellerVolume;
+                
+                ob.startCandleIndex = i;
+                ob.endCandleIndex = i + 1;
+                
+                g_orderBlocks.push_back(ob);
+            }
+        }
+
+        // --- Détection de l'Order Block Baissier ---
+        // Un OB baissier est une bougie haussière (clôture > ouverture) qui est la dernière
+        // bougie haussière avant un mouvement baissier impulsif.
+        // La logique est la suivante : la dernière bougie haussière a un volume
+        // vendeur dominant, puis le prix part à la baisse.
+        if (obCandle.close > obCandle.open && // C'est une bougie haussière
+            obCandle.sellerVolume > obCandle.buyerVolume * 1.5) // Volume vendeur dominant
+        {
+            // L'impulsion baissière : la bougie suivante casse le plus bas et clôture en baisse,
+            // et la suivante continue de descendre.
+            if (nextCandle.low < obCandle.low && nextCandle.close < nextCandle.open) {
+                OrderBlockInfo ob;
+                ob.startTime = obCandle.timestamp;
+                ob.isBullish = false;
+                ob.isValid = true;
+                ob.timeframe = g_currentInterval;
+                
+                // L'OB est la bougie elle-même
+                ob.high = obCandle.high;
+                ob.low = obCandle.low;
+                
+                ob.volume = obCandle.volume;
+                ob.highVolume = obCandle.buyerVolume;
+                ob.lowVolume = obCandle.sellerVolume;
+                
+                ob.startCandleIndex = i;
+                ob.endCandleIndex = i + 1;
+                
+                g_orderBlocks.push_back(ob);
+            }
+        }
+    }
+
+    DetectInvalidatedBlocks(g_orderBlocks, candles);
+    CombineOrderBlocks();
+    SortOrderBlocks();
+}

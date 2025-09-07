@@ -1,0 +1,6 @@
+Candlestick, vp, heatmap, orderblock, footprint, tape et tickstrike 
+Et les outils pour dessiner
+Candlestick = utilise Vp et orderblock.
+Tickstrike est un outil en plus utilisable partout.
+Footprint c'est comme la heatmap c'est à part. en fenetre comme candlestick.
+La heatmap et le footprint utilisent le session volume profile et le cumulative volume profile.

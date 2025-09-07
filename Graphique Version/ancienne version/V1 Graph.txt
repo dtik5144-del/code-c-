@@ -1,0 +1,410 @@
+#include <windows.h>    // Pour les fonctions Windows API (HWND, MSG, etc.)
+#include <gdiplus.h>    // Pour les fonctions de dessin GDI+
+#include <wininet.h>    // Pour les fonctions de communication HTTP (InternetOpen, HttpOpenRequest, etc.)
+#include <vector>       // Pour std::vector
+#include <string>       // Pour std::string
+#include <sstream>      // Pour std::ostringstream
+#include <iostream>     // Pour std::cerr
+#include <algorithm>    // Pour std::min_element, std::max_element
+#include <ctime>        // Pour std::time_t et std::time
+#include <fstream>      // Pour std::ifstream (pourrait être utilisé pour charger l'API Key depuis un fichier)
+#include <iomanip>      // Pour std::put_time
+#include "json.hpp"     // Inclut la bibliothèque JSON de nlohmann/json
+
+// Lie les bibliothèques nécessaires
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "wininet.lib")
+
+// Alias pour la bibliothèque JSON
+using json = nlohmann::json;
+// Utilise l'espace de noms Gdiplus pour simplifier l'accès aux classes GDI+
+using namespace Gdiplus;
+
+// Structure pour représenter une bougie (candlestick)
+struct Candle {
+    long timestamp; // Horodatage Unix de la bougie
+    float open, high, low, close; // Prix d'ouverture, le plus haut, le plus bas, et de clôture
+};
+
+// Vecteur global pour stocker les données des bougies
+std::vector<Candle> candles;
+
+/**
+ * @brief Récupère les données de bougies pour un symbole boursier donné depuis l'API Alpha Vantage.
+ *
+ * @param symbol Le symbole boursier (ex: "IBM", "AAPL").
+ * @param apiKey La clé API Alpha Vantage.
+ * @return Une chaîne de caractères contenant la réponse JSON de l'API, ou une chaîne vide en cas d'erreur.
+ */
+std::string GetStockDataFromAlphaVantage(const std::string& symbol, const std::string& apiKey) {
+    // Initialise WinINet
+    HINTERNET hInternet = InternetOpen("AlphaVantageClient", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    if (!hInternet) {
+        std::cerr << "Erreur : InternetOpen a échoué." << std::endl;
+        return "";
+    }
+
+    // Construit l'URL de la requête pour l'API Alpha Vantage (données intraday 5 minutes)
+    // outputsize=full pour obtenir plus de données historiques (jusqu'à 2 jours pour les comptes gratuits)
+    std::string url = "/query?function=TIME_SERIES_INTRADAY&symbol=" + symbol +
+                      "&interval=5min&outputsize=full&apikey=" + apiKey;
+
+    // Se connecte au serveur Alpha Vantage via HTTPS
+    HINTERNET hConnect = InternetConnectA(hInternet, "www.alphavantage.co", INTERNET_DEFAULT_HTTPS_PORT, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!hConnect) {
+        std::cerr << "Erreur de connexion à Alpha Vantage" << std::endl;
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    // Ouvre une requête HTTP GET
+    HINTERNET hRequest = HttpOpenRequestA(hConnect, "GET", url.c_str(), NULL, NULL, NULL, INTERNET_FLAG_SECURE, 0); // INTERNET_FLAG_SECURE pour HTTPS
+    if (!hRequest) {
+        std::cerr << "Erreur : HttpOpenRequest a échoué." << std::endl;
+        InternetCloseHandle(hConnect);
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    // Envoie la requête HTTP
+    if (!HttpSendRequestA(hRequest, NULL, 0, NULL, 0)) {
+        std::cerr << "Erreur lors de l'envoi de la requête : " << GetLastError() << std::endl;
+        InternetCloseHandle(hRequest);
+        InternetCloseHandle(hConnect);
+        InternetCloseHandle(hInternet);
+        return "";
+    }
+
+    // Lit la réponse de l'API
+    char buffer[4096]; // Tampon pour lire les données
+    DWORD bytesRead;   // Nombre d'octets lus
+    std::ostringstream response; // Flux pour accumuler la réponse
+
+    while (InternetReadFile(hRequest, buffer, sizeof(buffer), &bytesRead) && bytesRead != 0) {
+        response.write(buffer, bytesRead);
+    }
+
+    // Ferme les handles WinINet
+    InternetCloseHandle(hRequest);
+    InternetCloseHandle(hConnect);
+    InternetCloseHandle(hInternet);
+
+    return response.str(); // Retourne la réponse JSON
+}
+
+/**
+ * @brief Analyse les données JSON brutes d'Alpha Vantage et les convertit en un vecteur de bougies.
+ *
+ * @param jsonData La chaîne JSON à analyser.
+ */
+void ParseCandleData(const std::string& jsonData) {
+    candles.clear(); // Efface les anciennes données
+
+    try {
+        auto j = json::parse(jsonData); // Parse la chaîne JSON
+
+        // Vérifie si l'API a renvoyé un message d'erreur (souvent "Error Message" ou "Note")
+        if (j.contains("Error Message")) {
+            std::cerr << "Erreur de l'API Alpha Vantage : " << j["Error Message"].get<std::string>() << std::endl;
+            return;
+        }
+        if (j.contains("Note")) {
+            std::cerr << "Note de l'API Alpha Vantage : " << j["Note"].get<std::string>() << std::endl;
+            // Peut continuer si c'est juste une note d'information, mais souvent cela indique une limite de taux
+            return; 
+        }
+
+        // Accède à la section des séries temporelles
+        std::string timeSeriesKey = "Time Series (5min)"; // Clé spécifique pour les données 5min
+        if (!j.contains(timeSeriesKey)) {
+            std::cerr << "Erreur : La réponse JSON d'Alpha Vantage ne contient pas la clé '" << timeSeriesKey << "'." << std::endl;
+            return;
+        }
+
+        const auto& timeSeries = j[timeSeriesKey];
+
+        // Parcourt les données en ordre chronologique inverse pour les ajouter au vecteur (plus récent en premier si désiré, ou l'inverse)
+        // Alpha Vantage renvoie les données du plus récent au plus ancien, nous voulons les afficher du plus ancien au plus récent.
+        std::vector<Candle> tempCandles;
+        for (auto it = timeSeries.rbegin(); it != timeSeries.rend(); ++it) {
+            try {
+                // Le nom de la clé est l'horodatage (ex: "2023-10-27 16:00:00")
+                std::string timestampStr = it.key();
+                
+                // Convertit la chaîne de temps en timestamp Unix
+                std::tm t = {};
+                std::istringstream ss(timestampStr);
+                ss >> std::get_time(&t, "%Y-%m-%d %H:%M:%S");
+                if (ss.fail()) {
+                    std::cerr << "Erreur de parsing de la date : " << timestampStr << std::endl;
+                    continue; // Passe à la prochaine bougie si la date est mal formatée
+                }
+                long timestamp = std::mktime(&t); // Convertit tm en time_t (long)
+
+                // Extrait les prix
+                float open = std::stof(it.value()["1. open"].get<std::string>());
+                float high = std::stof(it.value()["2. high"].get<std::string>());
+                float low = std::stof(it.value()["3. low"].get<std::string>());
+                float close = std::stof(it.value()["4. close"].get<std::string>());
+
+                tempCandles.push_back(Candle{ timestamp, open, high, low, close });
+            } catch (const std::exception& inner_e) {
+                std::cerr << "Erreur lors de l'extraction des données de bougie pour " << it.key() << " : " << inner_e.what() << std::endl;
+            }
+        }
+        candles = tempCandles; // Affecte les bougies temporaires au vecteur global
+    } catch (const json::parse_error& e) {
+        std::cerr << "Erreur lors de l'analyse JSON : " << e.what() << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << "Erreur lors de l'analyse des données JSON (générique) : " << e.what() << std::endl;
+    }
+}
+
+/**
+ * @brief Dessine le graphique en chandeliers sur le contexte graphique GDI+.
+ *
+ * @param g L'objet Graphics sur lequel dessiner.
+ * @param rect Le rectangle client de la fenêtre.
+ */
+void DrawCandlestickChart(Graphics& g, const RECT& rect) {
+    if (candles.empty()) {
+        // Dessine un message si aucune donnée n'est disponible
+        SolidBrush textBrush(Color(255, 200, 200, 200)); // Couleur du texte (gris clair)
+        FontFamily fontFamily(L"Arial");
+        Font font(&fontFamily, 24, FontStyleRegular, UnitPixel);
+        StringFormat stringFormat;
+        stringFormat.SetAlignment(StringAlignmentCenter);
+        stringFormat.SetLineAlignment(StringAlignmentCenter);
+
+        // Crée un rectangle pour centrer le texte
+        RectF layoutRect(static_cast<float>(rect.left), static_cast<float>(rect.top),
+                         static_cast<float>(rect.right - rect.left), static_cast<float>(rect.bottom - rect.top));
+
+        g.DrawString(L"Chargement des données ou aucune donnée disponible...", -1, &font, layoutRect, &stringFormat, &textBrush);
+        return;
+    }
+
+    float margin = 40.0f; // Marge autour du graphique
+    float w = static_cast<float>(rect.right - rect.left) - margin * 2; // Largeur de la zone de dessin
+    float h = static_cast<float>(rect.bottom - rect.top) - margin * 2; // Hauteur de la zone de dessin
+
+    // Trouve les prix maximum et minimum pour la mise à l'échelle verticale
+    float maxPrice = candles[0].high;
+    float minPrice = candles[0].low;
+    for (const auto& candle : candles) {
+        if (candle.high > maxPrice) maxPrice = candle.high;
+        if (candle.low < minPrice) minPrice = candle.low;
+    }
+
+    // Ajoute un petit padding aux prix min/max pour éviter que les bougies ne touchent les bords
+    float priceRange = maxPrice - minPrice;
+    if (priceRange == 0) priceRange = 1.0f; // Évite la division par zéro si tous les prix sont identiques
+    float pricePadding = priceRange * 0.1f; // 10% de la plage de prix
+    maxPrice += pricePadding;
+    minPrice -= pricePadding;
+    priceRange = maxPrice - minPrice; // Recalcule après padding
+
+    float candleWidth = w / candles.size(); // Largeur de chaque bougie
+    if (candleWidth < 2) {
+        candleWidth = 2; // Assure une largeur minimale pour la visibilité
+    }
+
+    // Définit les stylos et les brosses pour les bougies haussières (vertes) et baissières (rouges)
+    // Les couleurs sont en ARGB (Alpha, Rouge, Vert, Bleu)
+    Pen redPen(Color(255, 255, 0, 0), 1);   // Rouge pour les bougies baissières
+    Pen greenPen(Color(255, 0, 255, 0), 1); // Vert pour les bougies haussières
+    SolidBrush redBrush(Color(255, 255, 0, 0));
+    SolidBrush greenBrush(Color(255, 0, 255, 0));
+
+    // Dessine les bougies
+    for (size_t i = 0; i < candles.size(); ++i) {
+        // Calcule la position X de la bougie
+        float x = margin + i * candleWidth;
+
+        // Calcule les positions Y pour l'ouverture, la clôture, le plus haut et le plus bas
+        // La formule (1 - (price - minPrice) / priceRange) inverse la coordonnée Y pour que les prix plus élevés soient en haut
+        float yOpen = margin + h * (1 - (candles[i].open - minPrice) / priceRange);
+        float yClose = margin + h * (1 - (candles[i].close - minPrice) / priceRange);
+        float yHigh = margin + h * (1 - (candles[i].high - minPrice) / priceRange);
+        float yLow = margin + h * (1 - (candles[i].low - minPrice) / priceRange);
+
+        // Détermine si la bougie est haussière ou baissière
+        Pen* pen = (candles[i].close >= candles[i].open) ? &greenPen : &redPen;
+        SolidBrush* brush = (candles[i].close >= candles[i].open) ? &greenBrush : &redBrush;
+
+        // Dessine la mèche (du plus haut au plus bas)
+        g.DrawLine(pen, PointF(x + candleWidth / 2, yHigh), PointF(x + candleWidth / 2, yLow));
+
+        // Dessine le corps de la bougie
+        float top = std::min(yOpen, yClose);
+        float height = abs(yClose - yOpen);
+        // Assure une hauteur minimale pour le corps si open == close
+        if (height < 1) height = 1; 
+        g.FillRectangle(brush, x, top, candleWidth - 1, height);
+    }
+    
+    // Dessine les axes et les étiquettes
+    Pen axisPen(Color(255, 200, 200, 200), 1); // Couleur des axes (gris clair)
+    g.DrawLine(&axisPen, margin, margin, margin, margin + h); // Axe Y (gauche)
+    g.DrawLine(&axisPen, margin, margin + h, margin + w, margin + h); // Axe X (bas)
+
+    // Étiquettes de prix sur l'axe Y
+    FontFamily fontFamily(L"Arial");
+    Font font(&fontFamily, 10, FontStyleRegular, UnitPixel);
+    SolidBrush textBrush(Color(255, 200, 200, 200));
+
+    // Dessine quelques étiquettes de prix
+    int numLabels = 5;
+    for (int i = 0; i <= numLabels; ++i) {
+        float price = minPrice + (maxPrice - minPrice) * i / numLabels;
+        float yPos = margin + h * (1 - (price - minPrice) / priceRange);
+        std::wstringstream ss;
+        ss.precision(2);
+        ss << std::fixed << price;
+        std::wstring priceStr = ss.str();
+        g.DrawString(priceStr.c_str(), -1, &font, PointF(margin - 35, yPos - 7), &textBrush);
+    }
+}
+
+/**
+ * @brief Procédure de fenêtre principale pour gérer les messages Windows.
+ *
+ * @param hwnd Le handle de la fenêtre.
+ * @param msg Le message Windows.
+ * @param wParam Le paramètre wParam du message.
+ * @param lParam Le paramètre lParam du message.
+ * @return Le résultat du traitement du message.
+ */
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps); // Commence le processus de peinture
+            Graphics g(hdc); // Crée un objet Graphics pour le contexte de périphérique
+
+            RECT clientRect;
+            GetClientRect(hwnd, &clientRect); // Obtient la taille de la zone client de la fenêtre
+
+            // Crée un double tampon (back buffer) pour un dessin sans scintillement
+            Bitmap backBuffer(clientRect.right, clientRect.bottom, &g);
+            Graphics* bufferGraphics = Graphics::FromImage(&backBuffer);
+            bufferGraphics->Clear(Color(255, 30, 30, 30)); // Efface le tampon avec un fond sombre
+
+            DrawCandlestickChart(*bufferGraphics, clientRect); // Dessine le graphique sur le tampon
+
+            g.DrawImage(&backBuffer, 0, 0); // Copie le contenu du tampon sur l'écran
+            delete bufferGraphics; // Libère les ressources du tampon
+            EndPaint(hwnd, &ps);   // Termine le processus de peinture
+            break;
+        }
+        case WM_SIZE:
+            // Invalide la zone cliente pour forcer un redessin lorsque la fenêtre est redimensionnée
+            InvalidateRect(hwnd, nullptr, TRUE);
+            break;
+        case WM_DESTROY:
+            // Envoie un message de sortie lorsque la fenêtre est détruite
+            PostQuitMessage(0);
+            break;
+        default:
+            // Gère les messages par défaut
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+    return 0;
+}
+
+// NOTE : La fonction LoadApiKey n'est plus utilisée directement car la clé est passée en dur pour le test.
+// Si vous souhaitez charger une clé d'un fichier, vous devrez adapter cette fonction
+// pour lire la clé Alpha Vantage spécifique ou rendre la fonction plus générique.
+std::string LoadApiKey() {
+    std::ifstream file("apikey.txt");
+    if (!file) {
+        std::cerr << "Erreur : Impossible de charger la clé API depuis 'apikey.txt'. Le fichier est manquant ou inaccessible." << std::endl;
+        return "";
+    }
+    std::string apiKey;
+    std::getline(file, apiKey);
+    return apiKey;
+}
+
+/**
+ * @brief Point d'entrée principal de l'application Windows.
+ *
+ * @param hInstance Handle de l'instance actuelle.
+ * @param hPrevInstance Handle de l'instance précédente (toujours NULL pour les applications 32 bits).
+ * @param lpCmdLine Ligne de commande.
+ * @param nCmdShow État d'affichage de la fenêtre.
+ * @return Code de sortie de l'application.
+ */
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    // Initialise GDI+
+    GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken;
+    GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+
+    // Clé API Alpha Vantage fournie pour le test.
+    // Remplacez par une lecture de fichier si vous préférez charger dynamiquement.
+    std::string alphaVantageApiKey = "Y6MRV23GM4GY7WM8"; 
+    // Si vous voulez tester Financial Modeling Prep, vous devrez implémenter une fonction similaire
+    // à GetStockDataFromAlphaVantage pour FMP et changer cette clé.
+    // std::string fmpApiKey = "X2EaC75yirrj74BAHIGTWjZJFt73kodX";
+
+
+    // Récupère les données boursières pour "IBM" (souvent utilisé dans les exemples Alpha Vantage)
+    // Vous pouvez changer "IBM" pour "AAPL" si vous préférez.
+    std::string rawJson = GetStockDataFromAlphaVantage("IBM", alphaVantageApiKey); 
+    
+    if (rawJson.empty()) {
+        std::cerr << "Erreur : Impossible de récupérer les données d'Alpha Vantage." << std::endl;
+        GdiplusShutdown(gdiplusToken);
+        return 1;
+    }
+
+    // Affiche la réponse JSON brute pour le débogage
+    std::cerr << "Réponse JSON d'Alpha Vantage : " << rawJson << std::endl; 
+
+    // Analyse les données JSON récupérées
+    ParseCandleData(rawJson);
+
+    // Enregistre la classe de fenêtre
+    const TCHAR CLASS_NAME[] = TEXT("CandlestickWindow");
+    WNDCLASS wc = {};
+    wc.lpfnWndProc = WndProc;              // Pointeur vers la procédure de fenêtre
+    wc.hInstance = hInstance;              // Handle de l'instance de l'application
+    wc.lpszClassName = CLASS_NAME;         // Nom de la classe de fenêtre
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); // Fond de la fenêtre (noir)
+    RegisterClass(&wc);
+
+    // Crée la fenêtre
+    HWND hwnd = CreateWindowEx(
+        0,                                  // Style de fenêtre étendu
+        CLASS_NAME,                         // Nom de la classe de fenêtre
+        TEXT("Graphique Boursier (Alpha Vantage + GDI+)"), // Titre de la fenêtre
+        WS_OVERLAPPEDWINDOW,                // Style de fenêtre (fenêtre standard avec titre, bordures, etc.)
+        CW_USEDEFAULT, CW_USEDEFAULT,       // Position initiale (par défaut)
+        1000, 600,                          // Taille initiale (largeur, hauteur)
+        nullptr, nullptr,                   // Fenêtre parente, menu
+        hInstance,                          // Handle de l'instance de l'application
+        nullptr                             // Données de création de fenêtre
+    );
+
+    if (!hwnd) {
+        std::cerr << "Erreur : CreateWindowEx a échoué." << std::endl;
+        GdiplusShutdown(gdiplusToken);
+        return 0;
+    }
+
+    // Affiche la fenêtre
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd); // Force le premier dessin
+
+    // Boucle de messages principale
+    MSG msg = {};
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg); // Traduit les messages de touches virtuelles en messages de caractères
+        DispatchMessage(&msg);  // Distribue le message à la procédure de fenêtre
+    }
+
+    // Arrête GDI+
+    GdiplusShutdown(gdiplusToken);
+    return 0;
+}
